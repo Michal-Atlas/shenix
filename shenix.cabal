@@ -1,0 +1,95 @@
+cabal-version:      3.0
+name:               shenix
+version:            0.1.0.0
+synopsis:           A shell where every pipeline step is a Nix derivation
+license:            MIT
+build-type:         Simple
+extra-doc-files:    README.md
+
+common shared
+  default-language:   GHC2021
+  default-extensions:
+    DerivingStrategies
+    LambdaCase
+    OverloadedStrings
+
+  ghc-options:
+    -Wall -Werror -Wcompat -Widentities -Wincomplete-record-updates
+    -Wincomplete-uni-patterns -Wmissing-deriving-strategies
+    -Wredundant-constraints
+
+library
+  import:          shared
+  hs-source-dirs:  src
+  exposed-modules:
+    Shenix.Builder
+    Shenix.Config
+    Shenix.Derivation
+    Shenix.Error
+    Shenix.Import
+    Shenix.Link
+    Shenix.Nix
+    Shenix.Outputs
+    Shenix.Parser
+    Shenix.Plan
+    Shenix.Progress
+    Shenix.Quote
+    Shenix.Repl
+    Shenix.Resolve
+    Shenix.Run
+    Shenix.StorePath
+    Shenix.Syntax
+
+  build-depends:
+    , aeson           >=2.1
+    , base            >=4.18 && <5
+    , bytestring
+    , containers
+    , directory
+    , filepath
+    , haskeline
+    , megaparsec      >=9
+    , process
+    , text
+    , transformers
+
+executable shenix
+  import:         shared
+  hs-source-dirs: app
+  main-is:        Main.hs
+  ghc-options:    -threaded
+  build-depends:
+    , base
+    , optparse-applicative
+    , shenix
+    , text
+
+test-suite spec
+  import:             shared
+  type:               exitcode-stdio-1.0
+  hs-source-dirs:     test
+  main-is:            Spec.hs
+  other-modules:
+    Shenix.BuilderSpec
+    Shenix.DerivationSpec
+    Shenix.LinkSpec
+    Shenix.NixSpec
+    Shenix.OutputsSpec
+    Shenix.ParserSpec
+    Shenix.PlanSpec
+    Shenix.ProgressSpec
+    Shenix.QuoteSpec
+    Shenix.StorePathSpec
+
+  build-depends:
+    , aeson
+    , base
+    , containers
+    , directory
+    , filepath
+    , hspec
+    , process
+    , QuickCheck
+    , shenix
+    , temporary
+    , text
