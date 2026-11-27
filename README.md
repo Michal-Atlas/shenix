@@ -50,9 +50,12 @@ line by line without building anything:
 * shenix tracks who last wrote each file. A step depends on another **only** if
   it reads a file that step wrote, or reads its stdout through `|`. Unrelated
   lines are independent and cache separately;
-* at the end, one root derivation depending on every step is realised by a
-  single `nix build`. Then stdout of lines without `>` is printed in order and
-  every written file is linked into the working directory.
+* at the end, one root derivation is realised by a single `nix build`. Like a
+  classic shell script's output, the root's output **is** the concatenation of
+  every unredirected stdout, in order, so every step runs, even one whose
+  stdout turns out empty (e.g. `sleep`). The root also depends on every other
+  step, so all written files get built. shenix prints the root's output and
+  links every written file into the working directory.
 
 If any step fails, the whole script fails: nothing is printed or linked and the
 exit code is 1. `exit N` stops interpreting; what came before is built and the

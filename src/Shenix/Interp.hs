@@ -112,5 +112,5 @@ finish cfg = do
     world <- get
     case batchSteps world of
         [] -> pure ()
-        steps -> lift (buildBatch cfg steps >> deliver cfg world)
+        _ -> lift (buildBatch cfg world >>= deliver cfg world)
     modify startBatch

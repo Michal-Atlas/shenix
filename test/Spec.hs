@@ -9,6 +9,7 @@ import Shenix.ParserSpec qualified
 import Shenix.PlanSpec qualified
 import Shenix.ProgressSpec qualified
 import Shenix.QuoteSpec qualified
+import Shenix.RunSpec qualified
 import Shenix.StorePathSpec qualified
 import Shenix.VerbositySpec qualified
 import Shenix.WorldSpec qualified
@@ -25,6 +26,7 @@ main = hspec $ do
     describe "Plan" Shenix.PlanSpec.spec
     describe "Progress" Shenix.ProgressSpec.spec
     describe "Quote" Shenix.QuoteSpec.spec
+    describe "Run" Shenix.RunSpec.spec
     describe "StorePath" Shenix.StorePathSpec.spec
     describe "Verbosity" Shenix.VerbositySpec.spec
     describe "World" Shenix.WorldSpec.spec

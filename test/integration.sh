@@ -21,7 +21,7 @@ check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; f
 fresh() { rm -rf "$root/$1"; mkdir -p "$root/$1"; cd "$root/$1"; }
 in_store() { [[ $(readlink "$1") == "$2"/nix/store/* ]]; }
 
-for tool in bash cp mkdir chmod tr wc touch cat grep sed sh ls; do
+for tool in bash cp mkdir chmod tr wc touch cat grep sed sh ls sleep; do
   [[ $(realpath "$(command -v "$tool")") == /nix/store/* ]] ||
     { echo "$tool is not from /nix/store; run inside 'nix develop'"; exit 2; }
 done
@@ -112,6 +112,12 @@ check "a failing line fails the whole script" test "$rc" = 1
 check "a failed script links nothing" test ! -e one -a ! -L one
 rc=0; out=$(run_shenix -c 'echo before; exit 3; echo after' 2>/dev/null) || rc=$?
 check "exit stops the script with its code" test "$rc:$out" = "3:before"
+printf 'echo one\necho two > f2\necho three | tr a-z A-Z\ncat <*f2\n' > concat.shx
+check "script stdout concatenates every unredirected stdout" \
+  test "$(run_shenix concat.shx)" = "$(printf 'one\nTHREE\ntwo')"
+printf "sleep 1\necho 'flake' > file.txt\nsleep 1\nexit 1\ncat < file.txt\n" > exit.shx
+rc=0; out=$(run_shenix exit.shx 2>/dev/null) || rc=$?
+check "exit 1 after writes: no output, file written, code 1" test "$rc:$out:$(cat file.txt)" = "1::flake"
 log=$(run_shenix --verbose=steps two.shx 2>&1 >/dev/null)
 check "rerunning a script is fully cached" bash -c '! grep -q "^\[todo\]" <<<"$1"' _ "$log"
 

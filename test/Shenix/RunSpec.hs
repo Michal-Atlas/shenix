@@ -1,0 +1,32 @@
+module Shenix.RunSpec (spec) where
+
+import Data.Text qualified as T
+import Shenix.Config (envFrom)
+import Shenix.Derivation (DrvSpec (..))
+import Shenix.Resolve (Toolchain (..))
+import Shenix.Run (rootSpec)
+import Shenix.StorePath (StorePath (..))
+import Shenix.Syntax (Command (..))
+import Shenix.Verbosity (quiet)
+import Shenix.World (Registered (..))
+import Test.Hspec
+
+toolchain :: Toolchain
+toolchain = Toolchain "/nix/store/b-bash/bin/bash" ["/nix/store/c-coreutils/bin"] [StorePath "/nix/store/b-bash"] []
+
+step :: String -> Registered
+step n = Registered (Command (T.pack n) []) (StorePath ("/nix/store/d-" <> n <> ".drv")) (StorePath ("/nix/store/o-" <> n))
+
+script :: DrvSpec -> T.Text
+script = T.unwords . drvArgs
+
+spec :: Spec
+spec = describe "rootSpec" $ do
+    let cfg = envFrom [] quiet
+        root = rootSpec cfg toolchain [step "a", step "b", step "c"] [StorePath "/nix/store/o-a", StorePath "/nix/store/o-c"]
+    it "concatenates the unredirected stdouts in order" $
+        script root `shouldSatisfy` T.isInfixOf "cat -- '/nix/store/o-a/stdout' '/nix/store/o-c/stdout' > \"$out\""
+    it "depends on every step, printed or not" $
+        drvInputDrvs root `shouldBe` map StorePath ["/nix/store/d-a.drv", "/nix/store/d-b.drv", "/nix/store/d-c.drv"]
+    it "produces empty output when nothing is printed" $
+        script (rootSpec cfg toolchain [step "a"] []) `shouldSatisfy` T.isInfixOf ": > \"$out\""

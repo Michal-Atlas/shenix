@@ -84,6 +84,7 @@ test-suite spec
     Shenix.PlanSpec
     Shenix.ProgressSpec
     Shenix.QuoteSpec
+    Shenix.RunSpec
     Shenix.StorePathSpec
     Shenix.VerbositySpec
     Shenix.WorldSpec
