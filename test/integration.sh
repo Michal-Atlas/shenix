@@ -143,6 +143,12 @@ check "--dry-run builds and links nothing" test ! -e dry-a -a ! -L dry-a -a ! -e
 check "--dry-run shows the dependency tree" grep -qF '└── [' <<<"$out"
 check "--dry-run explains where inputs come from" grep -qF '← reads dry-a from: echo hi' <<<"$out"
 check "--dry-run lists outputs and links" grep -qF 'would link: dry-a, dry-made' <<<"$out"
+out=$(LC_ALL=C LANG=C run_shenix --dry-run -c 'echo hi | wc -c' 2>&1)
+check "--dry-run draws its tree under the C locale" grep -qF '└── [' <<<"$out"
+printf 'echo héllo\n' > utf8.shx
+check "UTF-8 scripts run under the C locale" test "$(LC_ALL=C LANG=C run_shenix utf8.shx)" = "héllo"
+check "UTF-8 -c text and file names work under the C locale" \
+  test "$(LC_ALL=C LANG=C run_shenix -c 'echo héllo > ü.txt; cat <*ü.txt'):$(cat ü.txt)" = "héllo:héllo"
 printf 'echo one\necho two > f2\necho three | tr a-z A-Z\ncat <*f2\n' > concat.shx
 check "script stdout concatenates every unredirected stdout" \
   test "$(run_shenix concat.shx)" = "$(printf 'one\nTHREE\ntwo')"

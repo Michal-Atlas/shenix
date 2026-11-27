@@ -5,13 +5,14 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
+import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding, utf8)
 import Options.Applicative
 import Shenix.Config (Config (..), loadConfig)
 import Shenix.Repl (runInteractive, runScript)
 import Shenix.Verbosity
 import System.Environment (getArgs)
 import System.Exit (exitWith)
-import System.IO (hIsTerminalDevice, stdin)
+import System.IO (hIsTerminalDevice, hSetEncoding, stderr, stdin, stdout)
 
 data Options = Options
     { optLevel :: Int
@@ -42,6 +43,7 @@ verbosityOf opts = Verbosity (Set.unions (flagsForLevel (optLevel opts) : optFla
 
 main :: IO ()
 main = do
+    useUtf8
     args <- normaliseArgs <$> getArgs
     opts <- handleParseResult (execParserPure defaultPrefs parserInfo args)
     cfg <- (\c -> c{configDryRun = optDryRun opts}) <$> loadConfig (verbosityOf opts)
@@ -52,6 +54,18 @@ main = do
         (Nothing, Nothing)
             | interactive -> runInteractive cfg
             | otherwise -> runScript cfg =<< TIO.getContents
+
+{- | shenix's own text (tree drawing, messages, scripts, arguments, file
+names) is UTF-8 whatever the
+locale says; with @LANG=C@ the default encoding cannot even write @├@.
+Command output is passed through as raw bytes and is unaffected.
+-}
+useUtf8 :: IO ()
+useUtf8 = do
+    setLocaleEncoding utf8
+    setFileSystemEncoding utf8 -- command-line arguments and file names
+    setForeignEncoding utf8
+    mapM_ (`hSetEncoding` utf8) [stdin, stdout, stderr]
 
 parserInfo :: ParserInfo Options
 parserInfo =
