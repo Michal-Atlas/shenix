@@ -30,6 +30,10 @@ data Token
       TokAppend
     | -- | @;@ or a newline
       TokSep
+    | -- | A standalone @{@ (opens a group where a statement starts)
+      TokGroupOpen
+    | -- | A standalone @}@ (closes a group)
+      TokGroupClose
     | -- | Shell syntax shenix does not support, e.g. @&&@ or @2>@.
       TokUnsupported Text
     deriving stock (Eq, Show)
@@ -76,8 +80,16 @@ tokenP =
         , TokIn <$ char '<'
         , TokOut <$ char '>'
         , unsupportedP
+        , TokGroupOpen <$ standalone '{'
+        , TokGroupClose <$ standalone '}'
         , TokWord <$> wordP
         ]
+
+-- | A brace on its own, so that @{a,b}@, @{}@ or @x}@ remain words.
+standalone :: Char -> Lexer Char
+standalone c = try (char c <* lookAhead (void (satisfy ends) <|> eof))
+  where
+    ends x = isSpace x || x `elem` (";|<>" :: String)
 
 markedWordP :: Lexer ShellWord
 markedWordP = wordP <?> "a file name directly after the marker (no space)"
@@ -214,8 +226,8 @@ mergeLiterals = \case
 data Failure
     = -- | At this offset, with this message.
       FailAt Int Text
-    | -- | Input ended inside the construct starting at this offset.
-      FailIncomplete Int Text
+    | -- | Input ended inside a construct (@for@ or @{@) starting at this offset.
+      FailIncomplete Text Int Text
 
 type Parse a = Either Failure a
 
@@ -223,54 +235,92 @@ parseScript :: Text -> Either ShenixError [Statement]
 parseScript src = do
     toks <- tokenizeLocated src
     first (fromFailure src) $
-        statementsP Nothing toks >>= \case
+        statementsP TopLevel toks >>= \case
             (stmts, []) -> Right stmts
             (_, Tok o t : _) -> Left (FailAt o ("unexpected " <> describeToken t))
 
 fromFailure :: Text -> Failure -> ShenixError
 fromFailure src = \case
     FailAt o msg -> SyntaxError (locate src o) msg
-    FailIncomplete o msg -> ParseIncomplete (msg <> " to close the 'for' on line " <> T.pack (show (lineOf o)))
+    FailIncomplete what o msg -> ParseIncomplete (msg <> " to close the '" <> what <> "' on line " <> T.pack (show (lineOf o)))
   where
     lineOf o = 1 + T.count "\n" (T.take o src)
 
-{- | Statements separated by 'TokSep'. Inside a @for@ body (given the offset
-of its @for@), stops before @done@.
+-- | Which construct the statements being parsed belong to (with its offset).
+data Context = TopLevel | InFor Int | InGroup Int
+
+{- | Statements separated by 'TokSep'. Inside a @for@ body, stops before
+@done@; inside a group, before @}@.
 -}
-statementsP :: Maybe Int -> [Tok] -> Parse ([Statement], [Tok])
-statementsP enclosing toks = case dropWhile isSep toks of
-    [] -> maybe (Right ([], [])) (\o -> Left (FailIncomplete o "expected 'done'")) enclosing
-    rest@(Tok _ (TokWord w) : _) | isJust enclosing && literalWord w == Just "done" -> Right ([], rest)
-    rest -> do
-        (stmt, rest') <- statementP rest
-        first (stmt :) <$> statementsP enclosing rest'
+statementsP :: Context -> [Tok] -> Parse ([Statement], [Tok])
+statementsP ctx toks = case (ctx, dropWhile isSep toks) of
+    (TopLevel, []) -> Right ([], [])
+    (InFor o, []) -> Left (FailIncomplete "for" o "expected 'done'")
+    (InGroup o, []) -> Left (FailIncomplete "{" o "expected '}'")
+    (InFor _, rest@(Tok _ (TokWord w) : _)) | literalWord w == Just "done" -> Right ([], rest)
+    (InGroup _, rest@(Tok _ TokGroupClose : _)) -> Right ([], rest)
+    (_, Tok o TokGroupClose : _) -> Left (FailAt o "'}' without a matching '{'")
+    (_, rest) -> do
+        (stmt, rest') <- statementP ctx rest
+        first (stmt :) <$> statementsP ctx rest'
 
 isSep :: Tok -> Bool
 isSep = (== TokSep) . tokValue
 
-statementP :: [Tok] -> Parse (Statement, [Tok])
-statementP = \case
-    Tok o (TokWord w) : rest | literalWord w == Just "for" -> forP o rest
+statementP :: Context -> [Tok] -> Parse (Statement, [Tok])
+statementP ctx = \case
+    Tok o (TokWord w) : rest | literalWord w == Just "for" -> forP ctx o rest
+    Tok o TokGroupOpen : rest -> groupP ctx o rest
     toks -> do
-        let (simple, rest) = break isSep toks
+        let (simple, rest) = break (endsSimple ctx) toks
         stmt <- simpleStatement simple
         Right (stmt, rest)
 
+-- | A simple statement ends at a separator, or at the @}@ of its group.
+endsSimple :: Context -> Tok -> Bool
+endsSimple ctx tok = isSep tok || (isGroup ctx && tokValue tok == TokGroupClose)
+  where
+    isGroup = \case
+        InGroup _ -> True
+        _ -> False
+
+-- | After @{@ (at the given offset): @BODY }@ and what happens to the output.
+groupP :: Context -> Int -> [Tok] -> Parse (Statement, [Tok])
+groupP ctx o toks = do
+    (body, afterBody) <- statementsP (InGroup o) toks
+    let (outputToks, rest) = break (endsSimple ctx) (drop 1 afterBody)
+    output <- groupOutputP outputToks
+    Right (StGroup body output, rest)
+
+groupOutputP :: [Tok] -> Parse RawGroupOutput
+groupOutputP = \case
+    [] -> Right GroupPrinted
+    Tok o op : rest | Just mode <- outputMode op -> do
+        (w, extra) <- redirectTarget o (if mode == Append then ">>" else ">") rest
+        case extra of
+            [] -> Right (GroupRedirected mode w)
+            Tok at t : _ -> Left (FailAt at ("unexpected " <> describeToken t <> " after the group's redirection"))
+    [Tok o TokPipe] -> Left (FailAt o "missing command after '|'")
+    Tok _ TokPipe : rest -> case [at | Tok at TokIn <- takeWhile ((/= TokPipe) . tokValue) rest] of
+        at : _ -> Left (FailAt at "the group already feeds this pipeline's stdin; '<' cannot be used here")
+        [] -> GroupPiped <$> pipelineP rest
+    Tok o t : _ -> Left (FailAt o ("after '}' expected ';', a new line, '>', '>>' or '|', found " <> describeToken t))
+
 -- | After @for@ (at the given offset): @NAME in WORDS; do BODY; done@.
-forP :: Int -> [Tok] -> Parse (Statement, [Tok])
-forP o = \case
+forP :: Context -> Int -> [Tok] -> Parse (Statement, [Tok])
+forP ctx o = \case
     Tok _ (TokWord w) : rest
         | Just name <- literalWord w
         , isIdentifier name -> do
             afterIn <- keyword o "in" ("after 'for " <> name <> "'") rest
             (items, afterItems) <- forItemsP o afterIn
             body <- keyword o "do" "after the list of a 'for'" (dropWhile isSep afterItems)
-            (stmts, afterBody) <- statementsP (Just o) body
+            (stmts, afterBody) <- statementsP (InFor o) body
             afterDone <- keyword o "done" "to close the 'for'" afterBody
-            endOfStatement "'done'" afterDone
+            endOfStatement ctx "'done'" afterDone
             Right (StFor (VarName name) items stmts, afterDone)
     Tok at _ : _ -> Left (FailAt at "expected a loop variable name, e.g. 'for i in 1 2 3; do ...; done'")
-    [] -> Left (FailIncomplete o "expected a loop variable")
+    [] -> Left (FailIncomplete "for" o "expected a loop variable")
 
 isIdentifier :: Text -> Bool
 isIdentifier name = case T.uncons name of
@@ -282,17 +332,17 @@ forItemsP o = \case
     Tok _ (TokWord w) : rest -> first (w :) <$> forItemsP o rest
     Tok _ TokSep : rest -> Right ([], rest)
     Tok at t : _ -> Left (FailAt at ("unexpected " <> describeToken t <> " in the list of a 'for'; end the list with ';' or a new line"))
-    [] -> Left (FailIncomplete o "expected 'do'")
+    [] -> Left (FailIncomplete "for" o "expected 'do'")
 
 keyword :: Int -> Text -> Text -> [Tok] -> Parse [Tok]
 keyword o kw context = \case
     Tok _ (TokWord w) : rest | literalWord w == Just kw -> Right rest
     Tok at t : _ -> Left (FailAt at ("expected '" <> kw <> "' " <> context <> ", found " <> describeToken t))
-    [] -> Left (FailIncomplete o ("expected '" <> kw <> "'"))
+    [] -> Left (FailIncomplete "for" o ("expected '" <> kw <> "'"))
 
-endOfStatement :: Text -> [Tok] -> Parse ()
-endOfStatement what = \case
-    Tok at t : _ | t /= TokSep -> Left (FailAt at ("expected ';' or a new line after " <> what <> ", found " <> describeToken t))
+endOfStatement :: Context -> Text -> [Tok] -> Parse ()
+endOfStatement ctx what = \case
+    tok@(Tok at t) : _ | not (endsSimple ctx tok) -> Left (FailAt at ("expected ';' or a new line after " <> what <> ", found " <> describeToken t))
     _ -> Right ()
 
 simpleStatement :: [Tok] -> Parse Statement
@@ -364,6 +414,8 @@ collect toks acc = case toks of
         whenSet (accStdout acc) o "only one '>' or '>>' per command"
         collect rest' acc{accStdout = Just (o, mode, w)}
     Tok o (TokWord w) : rest -> collect rest acc{accArgs = accArgs acc ++ [(o, RawPlain w)]}
+    Tok o TokGroupOpen : rest -> collect rest acc{accArgs = accArgs acc ++ [(o, RawPlain (plainWord "{"))]}
+    Tok o TokGroupClose : rest -> collect rest acc{accArgs = accArgs acc ++ [(o, RawPlain (plainWord "}"))]}
     Tok o (TokMarked m w) : rest -> collect rest acc{accArgs = accArgs acc ++ [(o, RawMarked m w)]}
     Tok o (TokUnsupported what) : _ -> Left (FailAt o (unsupported what))
     Tok o t : _ -> Left (FailAt o ("unexpected " <> describeToken t))
@@ -411,4 +463,6 @@ describeToken = \case
     TokOut -> "'>'"
     TokAppend -> "'>>'"
     TokSep -> "';' or a new line"
+    TokGroupOpen -> "'{'"
+    TokGroupClose -> "'}'"
     TokUnsupported what -> "'" <> what <> "'"

@@ -5,6 +5,8 @@ module Shenix.Run (
     registerStep,
     buildBatch,
     rootSpec,
+    registerGroup,
+    groupSpec,
     deliver,
 ) where
 
@@ -17,6 +19,7 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.List (nub)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
+import Data.Text (Text)
 import Data.Text qualified as T
 import Shenix.Builder (StepEnv (..), builderScript)
 import Shenix.Config (Config (..), physicalPath)
@@ -106,22 +109,54 @@ buildBatch cfg world = do
 {- | The concatenation of every unredirected stdout, in order, like the
 output of a classic shell script.
 -}
-rootSpec :: Config -> Toolchain -> [Registered] -> [StorePath] -> DrvSpec
+rootSpec :: Config -> Toolchain -> [Registered] -> [Registered] -> DrvSpec
 rootSpec cfg tc steps prints =
     DrvSpec
         { drvName = "shenix-script"
         , drvSystem = configSystem cfg
         , drvBuilder = toolchainBash tc
-        , drvArgs = ["-c", "set -euo pipefail; export PATH=" <> path <> "; " <> concatenation]
+        , drvArgs = ["-c", catScript tc [] "\"$out\"" (map stdoutOf prints)]
         , drvSrcs = toolchainSrcs tc
         , drvInputDrvs = nub (map registeredDrv steps)
         }
+
+{- | A group's derivation: @$out/stdout@ is the previous content of a @>>@
+target (if any) followed by the stdout its lines did not redirect.
+-}
+registerGroup :: Config -> [Registered] -> Maybe Source -> App Registered
+registerGroup cfg captured previous = do
+    tc <- ExceptT (resolveToolchain cfg ["cat"])
+    let spec = groupSpec cfg tc captured previous
+    ExceptT (ensureInStore cfg (drvSrcs spec))
+    drv <- addDerivation cfg spec
+    out <- ExceptT (runNix cfg (NixDerivationShow drv) "") >>= except . outPathFromShow
+    pure (Registered (Command "{...}" []) drv out)
+
+groupSpec :: Config -> Toolchain -> [Registered] -> Maybe Source -> DrvSpec
+groupSpec cfg tc captured previous =
+    DrvSpec
+        { drvName = "shenix-group"
+        , drvSystem = configSystem cfg
+        , drvBuilder = toolchainBash tc
+        , drvArgs = ["-c", catScript tc ["mkdir -p \"$out/files\""] "\"$out/stdout\"" files]
+        , drvSrcs = nub (toolchainSrcs tc ++ concatMap sourceSrcs (maybeToList previous))
+        , drvInputDrvs = nub (map registeredDrv captured ++ concatMap sourceDrvs (maybeToList previous))
+        }
+  where
+    files = map sourcePath (maybeToList previous) ++ map stdoutOf captured
+
+stdoutOf :: Registered -> FilePath
+stdoutOf r = unStorePath (registeredOut r) </> "stdout"
+
+-- | A bash script concatenating files into @dest@ (empty when there are none).
+catScript :: Toolchain -> [Text] -> Text -> [FilePath] -> Text
+catScript tc prelude dest files =
+    T.intercalate "; " (["set -euo pipefail", "export PATH=" <> path] ++ prelude ++ [concatenation])
   where
     path = bashQuote (T.intercalate ":" (map T.pack (toolchainBinDirs tc)))
-    stdouts = [bashQuote (T.pack (unStorePath out </> "stdout")) | out <- prints]
     concatenation
-        | null stdouts = ": > \"$out\""
-        | otherwise = "cat -- " <> T.unwords stdouts <> " > \"$out\""
+        | null files = ": > " <> dest
+        | otherwise = "cat -- " <> T.unwords (map (bashQuote . T.pack) files) <> " > " <> dest
 
 -- | With the @steps@ flag, say which steps are cached before building.
 reportCache :: Config -> [Registered] -> App ()

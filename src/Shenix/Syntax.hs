@@ -12,6 +12,7 @@ module Shenix.Syntax (
     RawArg (..),
     RawCommand (..),
     RawPipeline (..),
+    RawGroupOutput (..),
     Statement (..),
     literalWord,
     plainWord,
@@ -22,6 +23,7 @@ module Shenix.Syntax (
     Command (..),
     Pipeline (..),
     Builtin (..),
+    GroupOutput (..),
     Line (..),
     renderCommand,
     markerText,
@@ -90,6 +92,16 @@ data Statement
     | StExit (Maybe ShellWord)
     | -- | @for name in words; do body; done@
       StFor VarName [ShellWord] [Statement]
+    | -- | @{ body }@ followed by what happens to its stdout
+      StGroup [Statement] RawGroupOutput
+    deriving stock (Eq, Show)
+
+-- | What follows the @}@ of a group.
+data RawGroupOutput
+    = GroupPrinted
+    | GroupRedirected RedirectMode ShellWord
+    | -- | @} | cmd ...@: the group's stdout is the pipeline's stdin
+      GroupPiped RawPipeline
     deriving stock (Eq, Show)
 
 -- | The text of a word without variables, e.g. to recognise keywords.
@@ -143,6 +155,14 @@ data Builtin
 data Line
     = LineBuiltin Builtin
     | LinePipeline Pipeline
+    | LineGroup [Line] GroupOutput
+    deriving stock (Eq, Show)
+
+-- | Where a group's concatenated stdout goes.
+data GroupOutput
+    = ToStdout
+    | ToFile Redirect
+    | ToPipeline Pipeline
     deriving stock (Eq, Show)
 
 -- | Render for display, markers included, quoting where needed.
@@ -165,4 +185,4 @@ renderWord w
     | not (T.null w) && T.all plain w = w
     | otherwise = bashQuote w
   where
-    plain c = isAlphaNum c || c `elem` ("-_./=:,+@%^" :: String)
+    plain c = isAlphaNum c || c `elem` ("-_./=:,+@%^{}" :: String)

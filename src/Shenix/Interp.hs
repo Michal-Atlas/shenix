@@ -22,7 +22,7 @@ import Shenix.Error (ShenixError (..))
 import Shenix.Import (Imported (..), importPath)
 import Shenix.Plan (Plan (..), StdinFrom (..), StepPlan (..), planPipeline)
 import Shenix.Progress (Event (..), emit)
-import Shenix.Run (App, StepInputs (..), buildBatch, deliver, registerStep)
+import Shenix.Run (App, StepInputs (..), buildBatch, deliver, registerGroup, registerStep)
 import Shenix.Syntax
 import Shenix.World
 import System.Directory (doesDirectoryExist, doesPathExist, getHomeDirectory, setCurrentDirectory)
@@ -49,7 +49,33 @@ interpretLine :: Config -> Line -> Interp Flow
 interpretLine cfg = \case
     LineBuiltin (BuiltinExit n) -> pure (ExitWith n)
     LineBuiltin (BuiltinCd dir) -> Proceed <$ changeDirectory dir
-    LinePipeline pl -> Proceed <$ interpretPipeline cfg pl
+    LinePipeline pl -> Proceed <$ interpretPipeline cfg Nothing pl
+    LineGroup body ToStdout -> interpretLines cfg body
+    LineGroup body output -> interpretGroup cfg body output
+
+{- | A redirected or piped group: its lines run as usual, but the stdout they
+do not redirect is captured into one group derivation instead of printed.
+An @exit@ inside still completes the redirection, then propagates.
+-}
+interpretGroup :: Config -> [Line] -> GroupOutput -> Interp Flow
+interpretGroup cfg body output = do
+    saved <- gets worldPrints
+    modify (\w -> w{worldPrints = []})
+    flow <- interpretLines cfg body
+    captured <- gets batchPrints
+    modify (\w -> w{worldPrints = saved})
+    previous <- appendedTo cfg (groupRedirect output)
+    reg <- lift (registerGroup cfg captured previous)
+    modify (recordStep reg [])
+    case output of
+        ToFile r -> modify (recordStdout reg (Just (redirectPath r)))
+        ToPipeline pl -> interpretPipeline cfg (Just (stdoutSource reg)) pl
+        ToStdout -> modify (recordStdout reg Nothing)
+    pure flow
+  where
+    groupRedirect = \case
+        ToFile r -> Just r
+        _ -> Nothing
 
 changeDirectory :: Maybe FilePath -> Interp ()
 changeDirectory dir = do
@@ -60,10 +86,11 @@ changeDirectory dir = do
         then liftIO (setCurrentDirectory path) >> modify (\w -> w{worldCwd = path})
         else lift (throwE (CdFailed target))
 
-interpretPipeline :: Config -> Pipeline -> Interp ()
-interpretPipeline cfg pl = do
+-- | Interpret a pipeline; a given source overrides its @<@ as the first stdin.
+interpretPipeline :: Config -> Maybe Source -> Pipeline -> Interp ()
+interpretPipeline cfg given pl = do
     plan <- lift (except (planPipeline pl))
-    stdin <- traverse (readTracked cfg) (stdinFile (NE.head (planSteps plan)))
+    stdin <- maybe (traverse (readTracked cfg) (stdinFile (NE.head (planSteps plan)))) (pure . Just) given
     previous <- appendedTo cfg (planStdout plan)
     regs <- interpretSteps cfg stdin previous (planSteps plan)
     modify (recordStdout (NE.last regs) (redirectPath <$> planStdout plan))

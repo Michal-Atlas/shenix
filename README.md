@@ -84,6 +84,19 @@ shenix: parse error at 1:11: '>' must be followed by a file name, found '>' (wri
 Unsupported shell syntax (`&&`, `||`, `&`, `( )`, backticks, `2>`) is
 reported as such rather than misread.
 
+Command groups collect the stdout of several lines, as in bash:
+
+```sh
+{ echo header; sort <*data } > report     # the trailing ';' before '}' is optional
+{ echo b; echo a } | sort                 # a group can feed a pipeline
+for i in {1..3}; do { echo $i; date } >> log; done
+```
+
+The group's output is one more derivation (the concatenation of its lines'
+unredirected stdout), redirected or piped like any step's stdout. Files
+written inside a group are tracked and linked as usual. A standalone `}`
+closes the group even in the middle of a command, so write `echo '}'` there.
+
 `for NAME in WORDS; do …; done` unrolls into one copy of the body per word,
 with `$NAME` / `${NAME}` expanded (not inside single quotes). Iterations see
 each other through files: with `<*>log`, each iteration depends on the previous

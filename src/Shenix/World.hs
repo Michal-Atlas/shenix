@@ -55,8 +55,8 @@ data World = World
     -- ^ Absolute path to the content its last writer produced.
     , worldSteps :: [Registered]
     -- ^ Steps registered since the last build, newest first.
-    , worldPrints :: [StorePath]
-    -- ^ Outputs whose stdout is printed after the build, newest first.
+    , worldPrints :: [Registered]
+    -- ^ Steps whose stdout is printed (or captured by a group), newest first.
     }
     deriving stock (Eq, Show)
 
@@ -101,12 +101,12 @@ recordStep r writes world =
 recordStdout :: Registered -> Maybe FilePath -> World -> World
 recordStdout r target world = case target of
     Just f -> world{worldWriters = Map.insert (worldKey world f) (stdoutSource r) (worldWriters world)}
-    Nothing -> world{worldPrints = registeredOut r : worldPrints world}
+    Nothing -> world{worldPrints = r : worldPrints world}
 
 batchSteps :: World -> [Registered]
 batchSteps = reverse . worldSteps
 
-batchPrints :: World -> [StorePath]
+batchPrints :: World -> [Registered]
 batchPrints = reverse . worldPrints
 
 -- | Files written by steps of the current batch: (absolute path, store file).

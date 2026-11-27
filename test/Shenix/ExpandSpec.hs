@@ -1,6 +1,7 @@
 module Shenix.ExpandSpec (spec) where
 
 import Data.Text (Text)
+import Data.Text qualified as T
 import Shenix.Error (ShenixError (..))
 import Shenix.Expand (expandScript)
 import Shenix.Parser (parseScript)
@@ -44,6 +45,12 @@ spec = describe "expandScript" $ do
     it "parses '>>' as append" $
         expand "echo run >> log.txt"
             `shouldBe` Right [LinePipeline (Pipeline (pure (Command "echo" [ArgText "run"])) Nothing (Just (Redirect Append "log.txt")))]
+    it "expands group bodies and outputs" $
+        expand "for i in a b; do { echo $i } >> $i.log; done"
+            `shouldBe` Right
+                [ LineGroup [LinePipeline (Pipeline (pure (Command "echo" [ArgText v])) Nothing Nothing)] (ToFile (Redirect Append (T.unpack v <> ".log")))
+                | v <- ["a", "b"]
+                ]
     it "leaves single-quoted variables alone" $
         argvs <$> expand "for i in 1; do echo '$i'; done"
             `shouldBe` Right [[ArgText "echo", ArgText "$i"]]

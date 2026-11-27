@@ -32,6 +32,13 @@ expandStatement env = \case
     StFor var items body -> do
         values <- concat <$> traverse (expandWords env) items
         concat <$> traverse (\v -> expandStatements (Map.insert var v env) body) values
+    StGroup body output -> pure <$> (LineGroup <$> expandStatements env body <*> expandGroupOutput env output)
+
+expandGroupOutput :: Env -> RawGroupOutput -> Either ShenixError GroupOutput
+expandGroupOutput env = \case
+    GroupPrinted -> Right ToStdout
+    GroupRedirected mode w -> ToFile . Redirect mode <$> expandPath env w
+    GroupPiped raw -> ToPipeline <$> expandPipeline env raw
 
 expandPipeline :: Env -> RawPipeline -> Either ShenixError Pipeline
 expandPipeline env (RawPipeline steps stdin stdout) =

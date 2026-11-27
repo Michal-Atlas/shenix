@@ -58,6 +58,10 @@ spec = do
             tokenize "a >> b" `shouldBe` Right [TokWord (lit "a"), TokAppend, TokWord (lit "b")]
         it "reads brace expressions" $
             tokenize "x{a,b}" `shouldBe` Right [TokWord (ShellWord [Literal "x", Braces [[Literal "a"], [Literal "b"]]])]
+        it "reads standalone braces as group tokens and others as words" $ do
+            tokenize "{ a }" `shouldBe` Right [TokGroupOpen, TokWord (lit "a"), TokGroupClose]
+            tokenize "{} x} '{'" `shouldBe` Right [TokWord (lit "{}"), TokWord (lit "x}"), TokWord (lit "{")]
+            tokenize "{a,b}" `shouldBe` Right [TokWord (ShellWord [Braces [[Literal "a"], [Literal "b"]]])]
         it "recognises unsupported operators" $
             tokenize "a && b 2>e" `shouldBe` Right [TokWord (lit "a"), TokUnsupported "&&", TokWord (lit "b"), TokUnsupported "2>", TokOut, TokWord (lit "e")]
         it "turns ';' and newlines into separators and drops comments" $
@@ -107,6 +111,29 @@ spec = do
             fmap (\(l, c, _) -> (l, c)) (syntaxError (parseScript "echo a && echo b")) `shouldBe` Just (1, 8)
         it "explains a malformed for loop" $
             syntaxError (parseScript "for i a b; do echo; done") `shouldBe` Just (1, 7, "expected 'in' after 'for i', found 'a'")
+        it "parses a redirected group with or without the trailing ';'" $ do
+            let body = [simple [cmd "a" []] Nothing Nothing, simple [cmd "b" []] Nothing Nothing]
+            parseScript "{ a; b } > f" `shouldBe` Right [StGroup body (GroupRedirected Truncate (lit "f"))]
+            parseScript "{ a; b; } >> f" `shouldBe` Right [StGroup body (GroupRedirected Append (lit "f"))]
+            parseScript "{\n a\n b\n}" `shouldBe` Right [StGroup body GroupPrinted]
+        it "parses a piped group" $
+            parseScript "{ a } | sort > out"
+                `shouldBe` Right [StGroup [simple [cmd "a" []] Nothing Nothing] (GroupPiped (RawPipeline (cmd "sort" [] :| []) Nothing (Just (Truncate, lit "out"))))]
+        it "nests groups and loops" $
+            parseScript "{ { a }; for i in 1; do b; done } > f"
+                `shouldBe` Right
+                    [ StGroup
+                        [StGroup [simple [cmd "a" []] Nothing Nothing] GroupPrinted, StFor (VarName "i") [lit "1"] [simple [cmd "b" []] Nothing Nothing]]
+                        (GroupRedirected Truncate (lit "f"))
+                    ]
+        it "keeps braces outside statement positions as words" $
+            parseScript "echo } {" `shouldBe` Right [simple [cmd "echo" [RawPlain (lit "}"), RawPlain (lit "{")]] Nothing Nothing]
+        it "reports an unclosed group as incomplete" $
+            parseScript "{ echo a" `shouldSatisfy` isIncomplete
+        it "explains what may follow a group" $ do
+            syntaxError (parseScript "{ a } x") `shouldBe` Just (1, 7, "after '}' expected ';', a new line, '>', '>>' or '|', found 'x'")
+            syntaxError (parseScript "{ a } | cat < f") `shouldBe` Just (1, 13, "the group already feeds this pipeline's stdin; '<' cannot be used here")
+            syntaxError (parseScript "a; }") `shouldBe` Just (1, 4, "'}' without a matching '{'")
         it "rejects a marked command name" $
             parseScript "<*a b" `shouldSatisfy` isParseError
         it "rejects '<' after the first command" $

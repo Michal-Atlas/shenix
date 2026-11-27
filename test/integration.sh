@@ -126,6 +126,18 @@ check "parse errors show line, column and a caret" \
   test "$(head -1 <<<"$err")" = "shenix: parse error at 2:11: '>' must be followed by a file name, found '>' (write '>>' without a space to append)"
 check "parse errors quote the source line" grep -qF '  2 | echo hi > > out' <<<"$err"
 check "a parse error builds nothing" test ! -e out -a ! -L out
+run_shenix -c '{ echo a; echo b } > grp'
+check "{ ... } > file collects the group's stdout" test "$(cat grp)" = "$(printf 'a\nb')"
+run_shenix -c '{ echo c; echo d; } >> grp'
+check "{ ...; } >> file appends" test "$(cat grp)" = "$(printf 'a\nb\nc\nd')"
+check "{ ... } | cmd pipes the group" test "$(run_shenix -c '{ echo b; echo a } | sort')" = "$(printf 'a\nb')"
+check "an unredirected group prints in place" test "$(run_shenix -c 'echo 1; { echo 2; echo 3 }; echo 4')" = "$(printf '1\n2\n3\n4')"
+run_shenix -c '{ echo x > inner; echo y } > outer'
+check "files written inside a group are linked" test "$(cat inner):$(cat outer)" = "x:y"
+run_shenix -c 'for i in {1..3}; do { echo $i; echo - } >> glog; done'
+check "groups in a loop chain through >>" test "$(cat glog)" = "$(printf '1\n-\n2\n-\n3\n-')"
+rc=0; run_shenix -c '{ echo a; exit 3; echo b } > gexit' 2>/dev/null || rc=$?
+check "exit inside a group completes its redirect" test "$rc:$(cat gexit)" = "3:a"
 printf 'echo one\necho two > f2\necho three | tr a-z A-Z\ncat <*f2\n' > concat.shx
 check "script stdout concatenates every unredirected stdout" \
   test "$(run_shenix concat.shx)" = "$(printf 'one\nTHREE\ntwo')"

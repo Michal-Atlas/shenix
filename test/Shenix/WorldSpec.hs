@@ -33,7 +33,7 @@ spec = do
         it "writes '>' targets" $
             lookupWriter (recordStdout (step "a") (Just "x") world) "x" `shouldBe` Just (stdoutSource (step "a"))
         it "queues stdout for printing otherwise" $
-            batchPrints (recordStdout (step "a") Nothing world) `shouldBe` [StorePath "/nix/store/o-a"]
+            batchPrints (recordStdout (step "a") Nothing world) `shouldBe` [step "a"]
     describe "dependencies" $ do
         it "only come from written files" $ do
             sourceDrvs (Source "/nix/store/i-in" (FromDisk (StorePath "/nix/store/i-in"))) `shouldBe` []
