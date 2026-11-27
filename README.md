@@ -28,6 +28,10 @@ $ shenix --verbose=steps -c 'echo hello | wc -c'
   existing ones are copied into the step's sandbox, missing ones are treated as
   outputs (their parent directories are created), collected into
   `$out/files/…` and symlinked back into the working directory. Later steps naming the same path see the earlier step's version.
+* Absolute arguments naming regular files on the host (`grep nix /etc/passwd`)
+  are added to the store and the argument is rewritten to that store path, so
+  the command sees the host's file rather than the sandbox's. Directories and
+  devices (e.g. `/dev/null`) are left alone and resolve inside the sandbox.
 * Builtins: `cd`, `exit`.
 * Links point into the store but are not GC roots; `nix store gc` may remove
   their targets.

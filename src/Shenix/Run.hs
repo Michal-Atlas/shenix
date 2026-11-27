@@ -12,6 +12,8 @@ import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT)
 import Data.Aeson (encode)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
+import Data.Either (fromRight)
+import Data.Foldable (toList)
 import Data.List (nub)
 import Data.List.NonEmpty (NonEmpty)
 import Data.List.NonEmpty qualified as NE
@@ -29,7 +31,7 @@ import Shenix.Error (ShenixError (..), renderError)
 import Shenix.Import (Imported (..), ensureInStore, importPath)
 import Shenix.Link (Link (..), applyLink, plannedLinks)
 import Shenix.Nix (NixCmd (..), isValidPath, outPathFromShow, runNix, runNixBuild)
-import Shenix.Outputs (pathArgs)
+import Shenix.Outputs (absolutePathArgs, pathArgs)
 import Shenix.Parser (parseLine)
 import Shenix.Plan
 import Shenix.Progress (Event (..), StepStatus (..), emit)
@@ -41,6 +43,7 @@ import System.Directory (doesPathExist, getHomeDirectory, setCurrentDirectory)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hFlush, stderr, stdout)
+import System.Posix.Files (getFileStatus, isRegularFile)
 
 type App = ExceptT ShenixError IO
 
@@ -78,8 +81,18 @@ runPipeline cfg pl = runExceptT $ do
 
 planInCwd :: Pipeline -> IO Plan
 planInCwd pl = do
-    existing <- filterM doesPathExist (concatMap pathArgs (pipelineSteps pl))
-    pure (planPipeline (`elem` existing) pl)
+    let commands = toList (pipelineSteps pl)
+    existing <- filterM doesPathExist (concatMap pathArgs commands)
+    hostFiles <- filterM isRegularHostFile (concatMap absolutePathArgs commands)
+    pure (planPipeline (HostView (`elem` existing) (`elem` hostFiles)) pl)
+
+{- | Only regular files (following links) are imported; directories could be
+huge, and devices or sockets cannot be added to the store.
+-}
+isRegularHostFile :: FilePath -> IO Bool
+isRegularHostFile path = fromRight False <$> tryIO (isRegularFile <$> getFileStatus path)
+  where
+    tryIO = try :: IO a -> IO (Either IOException a)
 
 importAll :: Config -> [FilePath] -> App (Map FilePath Imported)
 importAll cfg paths = Map.fromList <$> traverse importOne (nub paths)
@@ -127,9 +140,11 @@ stepDeps tc imports done step = StepDeps env srcs drvs
   where
     stdin = stdinSource imports done step
     staged = mapMaybe (resolveStaged imports done) (stepStaged step)
-    sources = maybeToList stdin ++ map snd staged
+    hostFiles = mapMaybe (\p -> (p,) . fromImport <$> Map.lookup p imports) (stepHostFiles step)
+    sources = maybeToList stdin ++ map snd staged ++ map snd hostFiles
     stagedPaths = [(p, sourcePath src) | (p, src) <- staged]
-    env = StepEnv (toolchainBinDirs tc) (stepCommand step) (sourcePath <$> stdin) stagedPaths (stepOutputs step)
+    command = rewriteArgs (Map.fromList [(p, sourcePath src) | (p, src) <- hostFiles]) (stepCommand step)
+    env = StepEnv (toolchainBinDirs tc) command (sourcePath <$> stdin) stagedPaths (stepOutputs step)
     srcs = nub (toolchainSrcs tc ++ map importedRoot (concatMap sourceImports sources))
     drvs = nub (map registeredDrv (concatMap sourceSteps sources))
 

@@ -21,7 +21,7 @@ check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; f
 fresh() { rm -rf "$root/$1"; mkdir -p "$root/$1"; cd "$root/$1"; }
 in_store() { [[ $(readlink "$1") == "$2"/nix/store/* ]]; }
 
-for tool in bash cp mkdir chmod tr wc touch cat; do
+for tool in bash cp mkdir chmod tr wc touch cat grep; do
   [[ $(realpath "$(command -v "$tool")") == /nix/store/* ]] ||
     { echo "$tool is not from /nix/store; run inside 'nix develop'"; exit 2; }
 done
@@ -68,6 +68,19 @@ run_shenix -c 'cp ./in.txt ./copy.txt'
 check "existing input is staged" test "$(cat copy.txt)" = "$(cat in.txt)"
 run_shenix -c 'touch ./later | cat ./later > seen'
 check "later step sees earlier output" test -L later -a -L seen
+
+fresh host-files
+expected=$(grep 'nix' /etc/passwd || true)
+if [[ -n $expected ]]; then
+  check "grep 'nix' /etc/passwd reads the host's file" \
+    test "$(run_shenix -c "grep 'nix' /etc/passwd")" = "$expected"
+else
+  echo "skip - /etc/passwd has no 'nix' line on this host"
+fi
+printf 'alpha\nnix-beta\n' > "$root/host.txt"
+check "absolute host file outside cwd is imported" \
+  test "$(run_shenix -c "grep nix $root/host.txt")" = "nix-beta"
+check "devices are left to the sandbox" test "$(run_shenix -c 'cat /dev/null')" = ""
 
 fresh custom-store
 store="$root/store"

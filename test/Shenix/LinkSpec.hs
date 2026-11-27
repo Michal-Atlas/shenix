@@ -11,7 +11,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
 step :: Int -> [FilePath] -> StepPlan
-step i = StepPlan i (Command "c" []) StdinNone []
+step i outs = StepPlan i (Command "c" []) StdinNone [] outs []
 
 spec :: Spec
 spec = do

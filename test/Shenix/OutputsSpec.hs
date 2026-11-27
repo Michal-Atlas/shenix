@@ -16,6 +16,9 @@ spec = do
             isPathLike "/etc/passwd" `shouldBe` False
             isPathLike "../up" `shouldBe` False
             isPathLike "./" `shouldBe` False
+    describe "absolutePathArgs" $
+        it "keeps absolute arguments verbatim" $
+            absolutePathArgs (Command "grep" ["nix", "/etc/passwd", "./x", "/etc/passwd"]) `shouldBe` ["/etc/passwd"]
     describe "pathArgs" $
         it "normalises and deduplicates" $
             pathArgs (Command "cp" ["./a", "a", "a/", "out/b", "./out/b"]) `shouldBe` ["a", "out/b"]

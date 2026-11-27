@@ -53,6 +53,7 @@ library
     , process
     , text
     , transformers
+    , unix
 
 executable shenix
   import:         shared

@@ -7,8 +7,10 @@ module Shenix.Plan (
     Staged (..),
     StepPlan (..),
     Plan (..),
+    HostView (..),
     planPipeline,
     cwdInputs,
+    rewriteArgs,
 ) where
 
 import Data.List (mapAccumL)
@@ -17,8 +19,9 @@ import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (mapMaybe)
-import Shenix.Outputs (pathArgs)
-import Shenix.Syntax (Command, Pipeline (..))
+import Data.Text qualified as T
+import Shenix.Outputs (absolutePathArgs, pathArgs)
+import Shenix.Syntax (Command (..), Pipeline (..))
 
 data StdinFrom
     = -- | Read from @/dev/null@.
@@ -50,6 +53,8 @@ data StepPlan = StepPlan
     , stepStaged :: [Staged]
     , stepOutputs :: [FilePath]
     -- ^ Paths collected into the step's output if the command creates them.
+    , stepHostFiles :: [FilePath]
+    -- ^ Absolute arguments naming host files; imported and rewritten to store paths.
     }
     deriving stock (Eq, Show)
 
@@ -59,18 +64,27 @@ data Plan = Plan
     }
     deriving stock (Eq, Show)
 
--- | Plan a pipeline, given which relative paths exist in the working directory.
-planPipeline :: (FilePath -> Bool) -> Pipeline -> Plan
-planPipeline exists pl = Plan steps (pipelineStdout pl)
+-- | What planning needs to know about the host's files.
+data HostView = HostView
+    { cwdHas :: FilePath -> Bool
+    -- ^ Does this relative path exist in the working directory?
+    , isHostFile :: FilePath -> Bool
+    -- ^ Is this absolute path a regular file on the host?
+    }
+
+planPipeline :: HostView -> Pipeline -> Plan
+planPipeline host pl = Plan steps (pipelineStdout pl)
   where
     numbered = NE.zip (1 :| [2 ..]) (pipelineSteps pl)
-    steps = snd (mapAccumL (planStep exists firstStdin) Map.empty numbered)
+    steps = snd (mapAccumL (planStep host firstStdin) Map.empty numbered)
     firstStdin = maybe StdinNone StdinInput (pipelineStdin pl)
 
 -- | Plan one step; the map records which step last declared each output.
-planStep :: (FilePath -> Bool) -> StdinFrom -> Map FilePath Int -> (Int, Command) -> (Map FilePath Int, StepPlan)
-planStep exists firstStdin produced (i, cmd) = (produced', StepPlan i cmd stdin staged outputs)
+planStep :: HostView -> StdinFrom -> Map FilePath Int -> (Int, Command) -> (Map FilePath Int, StepPlan)
+planStep host firstStdin produced (i, cmd) = (produced', StepPlan i cmd stdin staged outputs hostFiles)
   where
+    exists = cwdHas host
+    hostFiles = filter (isHostFile host) (absolutePathArgs cmd)
     paths = pathArgs cmd
     staged = mapMaybe (stageFor exists produced) paths
     outputs = filter (not . exists) paths
@@ -82,11 +96,20 @@ stageFor exists produced p
     | exists p = Just (Staged p FromCwd)
     | otherwise = Staged p . FromStep <$> Map.lookup p produced
 
--- | Every working-directory file the plan needs imported into the store.
+-- | Every host file (working directory or absolute) the plan imports into the store.
 cwdInputs :: Plan -> [FilePath]
 cwdInputs plan = concatMap stepInputs (NE.toList (planSteps plan))
   where
-    stepInputs s = stdinInput (stepStdin s) ++ [stagedPath st | st <- stepStaged s, stagedSource st == FromCwd]
+    stepInputs s =
+        stdinInput (stepStdin s)
+            ++ [stagedPath st | st <- stepStaged s, stagedSource st == FromCwd]
+            ++ stepHostFiles s
     stdinInput = \case
         StdinInput f -> [f]
         _ -> []
+
+-- | Replace arguments that exactly match a key, e.g. host files by store paths.
+rewriteArgs :: Map FilePath FilePath -> Command -> Command
+rewriteArgs replacements (Command name args) = Command name (map replace args)
+  where
+    replace arg = maybe arg T.pack (Map.lookup (T.unpack arg) replacements)
