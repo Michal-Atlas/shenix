@@ -138,6 +138,11 @@ run_shenix -c 'for i in {1..3}; do { echo $i; echo - } >> glog; done'
 check "groups in a loop chain through >>" test "$(cat glog)" = "$(printf '1\n-\n2\n-\n3\n-')"
 rc=0; run_shenix -c '{ echo a; exit 3; echo b } > gexit' 2>/dev/null || rc=$?
 check "exit inside a group completes its redirect" test "$rc:$(cat gexit)" = "3:a"
+out=$(run_shenix --dry-run -c 'echo hi > dry-a; cat <*dry-a | tr a-z A-Z; touch >*dry-made')
+check "--dry-run builds and links nothing" test ! -e dry-a -a ! -L dry-a -a ! -e dry-made
+check "--dry-run shows the dependency tree" grep -qF '└── [' <<<"$out"
+check "--dry-run explains where inputs come from" grep -qF '← reads dry-a from: echo hi' <<<"$out"
+check "--dry-run lists outputs and links" grep -qF 'would link: dry-a, dry-made' <<<"$out"
 printf 'echo one\necho two > f2\necho three | tr a-z A-Z\ncat <*f2\n' > concat.shx
 check "script stdout concatenates every unredirected stdout" \
   test "$(run_shenix concat.shx)" = "$(printf 'one\nTHREE\ntwo')"

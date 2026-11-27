@@ -17,12 +17,12 @@ import Control.Monad.Trans.State.Strict (StateT, get, gets, modify, runStateT)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
 import Data.Maybe (isJust)
-import Shenix.Config (Config)
+import Shenix.Config (Config (..))
 import Shenix.Error (ShenixError (..))
 import Shenix.Import (Imported (..), importPath)
 import Shenix.Plan (Plan (..), StdinFrom (..), StepPlan (..), planPipeline)
 import Shenix.Progress (Event (..), emit)
-import Shenix.Run (App, StepInputs (..), buildBatch, deliver, registerGroup, registerStep)
+import Shenix.Run (App, StepInputs (..), buildBatch, deliver, dryRun, registerGroup, registerStep)
 import Shenix.Syntax
 import Shenix.World
 import System.Directory (doesDirectoryExist, doesPathExist, getHomeDirectory, setCurrentDirectory)
@@ -59,13 +59,14 @@ An @exit@ inside still completes the redirection, then propagates.
 -}
 interpretGroup :: Config -> [Line] -> GroupOutput -> Interp Flow
 interpretGroup cfg body output = do
-    saved <- gets worldPrints
-    modify (\w -> w{worldPrints = []})
+    outer <- get
+    modify (\w -> w{worldPrints = [], worldCapturing = True})
     flow <- interpretLines cfg body
     captured <- gets batchPrints
-    modify (\w -> w{worldPrints = saved})
+    modify (\w -> w{worldPrints = worldPrints outer, worldCapturing = worldCapturing outer})
     previous <- appendedTo cfg (groupRedirect output)
-    reg <- lift (registerGroup cfg captured previous)
+    use <- stdoutUse (groupRedirect output) (case output of ToPipeline _ -> True; _ -> False)
+    reg <- lift (registerGroup cfg captured previous use)
     modify (recordStep reg [])
     case output of
         ToFile r -> modify (recordStdout reg (Just (redirectPath r)))
@@ -92,7 +93,8 @@ interpretPipeline cfg given pl = do
     plan <- lift (except (planPipeline pl))
     stdin <- maybe (traverse (readTracked cfg) (stdinFile (NE.head (planSteps plan)))) (pure . Just) given
     previous <- appendedTo cfg (planStdout plan)
-    regs <- interpretSteps cfg stdin previous (planSteps plan)
+    lastUse <- stdoutUse (planStdout plan) False
+    regs <- interpretSteps cfg stdin (previous, lastUse) (planSteps plan)
     modify (recordStdout (NE.last regs) (redirectPath <$> planStdout plan))
   where
     stdinFile step = case stepStdin step of
@@ -110,20 +112,27 @@ appendedTo cfg = \case
         if isJust known || onDisk then Just <$> readTracked cfg path else pure Nothing
     _ -> pure Nothing
 
-{- | Steps run in order; each one's stdout feeds the next. The last step's
-stdout is appended to @previous@ when given.
--}
-interpretSteps :: Config -> Maybe Source -> Maybe Source -> NonEmpty StepPlan -> Interp (NonEmpty Registered)
-interpretSteps cfg stdin previous (step :| rest) = case rest of
-    [] -> pure <$> interpretStep cfg stdin previous step
-    next : more -> do
-        reg <- interpretStep cfg stdin Nothing step
-        NE.cons reg <$> interpretSteps cfg (Just (stdoutSource reg)) previous (next :| more)
+-- | Where the stdout of a line's last step (or of a group) goes.
+stdoutUse :: Maybe Redirect -> Bool -> Interp StdoutUse
+stdoutUse redirect piped = case redirect of
+    Just (Redirect mode f) -> pure (StdoutToFile mode f)
+    Nothing | piped -> pure StdoutPiped
+    Nothing -> gets (\w -> if worldCapturing w then StdoutGrouped else StdoutPrinted)
 
-interpretStep :: Config -> Maybe Source -> Maybe Source -> StepPlan -> Interp Registered
-interpretStep cfg stdin previous step = do
+{- | Steps run in order; each one's stdout feeds the next. The last step's
+stdout goes where @lastOut@ says, appended to its source when given.
+-}
+interpretSteps :: Config -> Maybe Source -> (Maybe Source, StdoutUse) -> NonEmpty StepPlan -> Interp (NonEmpty Registered)
+interpretSteps cfg stdin lastOut (step :| rest) = case rest of
+    [] -> pure <$> interpretStep cfg stdin lastOut step
+    next : more -> do
+        reg <- interpretStep cfg stdin (Nothing, StdoutPiped) step
+        NE.cons reg <$> interpretSteps cfg (Just (stdoutSource reg)) lastOut (next :| more)
+
+interpretStep :: Config -> Maybe Source -> (Maybe Source, StdoutUse) -> StepPlan -> Interp Registered
+interpretStep cfg stdin (previous, use) step = do
     reads' <- traverse (\p -> (p,) <$> readTracked cfg p) (stepReads step)
-    reg <- lift (registerStep cfg step (StepInputs stdin reads' previous))
+    reg <- lift (registerStep cfg step (StepInputs stdin reads' previous use))
     modify (recordStep reg (stepWrites step))
     pure reg
 
@@ -154,5 +163,6 @@ finish cfg = do
     world <- get
     case batchSteps world of
         [] -> pure ()
+        _ | configDryRun cfg -> lift (dryRun cfg world)
         _ -> lift (buildBatch cfg world >>= deliver cfg world)
     modify startBatch

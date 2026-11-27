@@ -6,7 +6,7 @@ import Data.Set qualified as Set
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Options.Applicative
-import Shenix.Config (loadConfig)
+import Shenix.Config (Config (..), loadConfig)
 import Shenix.Repl (runInteractive, runScript)
 import Shenix.Verbosity
 import System.Environment (getArgs)
@@ -16,6 +16,7 @@ import System.IO (hIsTerminalDevice, stdin)
 data Options = Options
     { optLevel :: Int
     , optFlags :: [Set VerboseFlag]
+    , optDryRun :: Bool
     , optCommand :: Maybe String
     , optScript :: Maybe FilePath
     }
@@ -25,6 +26,7 @@ optionsP =
     Options
         <$> verboseCountP
         <*> many (option (eitherReader parseFlags) (long "verbose" <> metavar "FLAGS" <> help flagsHelp))
+        <*> switch (long "dry-run" <> short 'n' <> help "Show the dependency tree of what would run, without building anything")
         <*> optional (strOption (short 'c' <> metavar "SCRIPT" <> help "Run a script given inline and exit"))
         <*> optional (strArgument (metavar "FILE" <> help "Run a script file"))
 
@@ -42,7 +44,7 @@ main :: IO ()
 main = do
     args <- normaliseArgs <$> getArgs
     opts <- handleParseResult (execParserPure defaultPrefs parserInfo args)
-    cfg <- loadConfig (verbosityOf opts)
+    cfg <- (\c -> c{configDryRun = optDryRun opts}) <$> loadConfig (verbosityOf opts)
     interactive <- hIsTerminalDevice stdin
     exitWith =<< case (optCommand opts, optScript opts) of
         (Just script, _) -> runScript cfg (T.pack script)

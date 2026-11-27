@@ -119,6 +119,35 @@ unfinished `for` continues on the next line.
 No Nix expressions are evaluated: derivations are written as JSON directly, so
 no `--impure` is needed. Every nix call passes `--option substitute false`.
 
+## Dry run
+
+`--dry-run` (`-n`) interprets the script and registers its derivations, but
+builds, runs and links nothing. It prints the dependency tree instead: the
+steps nothing depends on at the top, each followed by what it reads (from disk
+or from which command), where its stdout goes, which files it writes, and the
+steps it depends on. A dependency shared by several steps is expanded once.
+
+```console
+$ shenix --dry-run -c 'echo hi > a; cat <*a | tr a-z A-Z; sort <*in >*out'
+dry run: 4 steps, 1 cached, 3 to build; nothing was run
+script (prints the stdout of 2 steps)
+├── [todo] tr a-z A-Z
+│   │ ← stdin from: cat <*a
+│   │ → stdout: printed
+│   └── [todo] cat <*a
+│       │ ← reads a from: echo hi
+│       │ → stdout: piped into the next command
+│       └── [cached] echo hi
+│             → stdout: > a
+└── [todo] sort <*in >*out
+      ← reads in from disk
+      → stdout: printed
+      → writes out
+would link: a, out
+```
+
+Add `--verbose=paths` to see each step's `.drv` and output path.
+
 ## Verbosity
 
 `-v` shows build progress through [nix-output-monitor](https://github.com/maralorn/nix-output-monitor).

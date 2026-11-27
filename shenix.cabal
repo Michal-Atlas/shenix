@@ -25,6 +25,7 @@ library
     Shenix.Builder
     Shenix.Config
     Shenix.Derivation
+    Shenix.DryRun
     Shenix.Error
     Shenix.Expand
     Shenix.Import
@@ -77,6 +78,7 @@ test-suite spec
   other-modules:
     Shenix.BuilderSpec
     Shenix.DerivationSpec
+    Shenix.DryRunSpec
     Shenix.ExpandSpec
     Shenix.LinkSpec
     Shenix.NixSpec

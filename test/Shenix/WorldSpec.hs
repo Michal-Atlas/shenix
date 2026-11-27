@@ -7,7 +7,7 @@ import Shenix.World
 import Test.Hspec
 
 step :: String -> Registered
-step name = Registered (Command "c" []) (StorePath ("/nix/store/d-" <> name <> ".drv")) (StorePath ("/nix/store/o-" <> name))
+step name = registered (Command "c" []) (StorePath ("/nix/store/d-" <> name <> ".drv")) (StorePath ("/nix/store/o-" <> name))
 
 world :: World
 world = emptyWorld "/work"

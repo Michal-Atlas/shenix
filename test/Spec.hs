@@ -2,6 +2,7 @@ module Main (main) where
 
 import Shenix.BuilderSpec qualified
 import Shenix.DerivationSpec qualified
+import Shenix.DryRunSpec qualified
 import Shenix.ExpandSpec qualified
 import Shenix.LinkSpec qualified
 import Shenix.NixSpec qualified
@@ -19,6 +20,7 @@ main :: IO ()
 main = hspec $ do
     describe "Builder" Shenix.BuilderSpec.spec
     describe "Derivation" Shenix.DerivationSpec.spec
+    describe "DryRun" Shenix.DryRunSpec.spec
     describe "Expand" Shenix.ExpandSpec.spec
     describe "Link" Shenix.LinkSpec.spec
     describe "Nix" Shenix.NixSpec.spec

@@ -3,6 +3,10 @@ each file, and which steps and outputs are waiting for the next build.
 -}
 module Shenix.World (
     Registered (..),
+    Input (..),
+    InputRole (..),
+    StdoutUse (..),
+    registered,
     Origin (..),
     Source (..),
     World (..),
@@ -23,7 +27,7 @@ module Shenix.World (
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Shenix.StorePath (StorePath (..))
-import Shenix.Syntax (Command)
+import Shenix.Syntax (Command, RedirectMode)
 import System.FilePath (joinPath, splitDirectories, (</>))
 
 -- | A step registered with Nix (not necessarily built yet).
@@ -31,7 +35,40 @@ data Registered = Registered
     { registeredCommand :: Command
     , registeredDrv :: StorePath
     , registeredOut :: StorePath
+    , registeredInputs :: [Input]
+    -- ^ What it reads, for explaining the dependency tree.
+    , registeredWrites :: [FilePath]
+    -- ^ Files it writes (@>*@, @<*>@).
+    , registeredStdout :: StdoutUse
     }
+    deriving stock (Eq, Show)
+
+-- | A registered step with no recorded inputs or outputs.
+registered :: Command -> StorePath -> StorePath -> Registered
+registered cmd drv out = Registered cmd drv out [] [] StdoutPrinted
+
+data Input = Input
+    { inputRole :: InputRole
+    , inputSource :: Source
+    }
+    deriving stock (Eq, Show)
+
+data InputRole
+    = ReadsStdin
+    | ReadsFile FilePath
+    | -- | the previous content of a @>>@ target
+      AppendsTo FilePath
+    | -- | a group collecting a step's stdout
+      Collects
+    deriving stock (Eq, Show)
+
+-- | Where a step's stdout goes.
+data StdoutUse
+    = StdoutPrinted
+    | StdoutPiped
+    | StdoutToFile RedirectMode FilePath
+    | -- | captured by the enclosing group
+      StdoutGrouped
     deriving stock (Eq, Show)
 
 -- | Where the content of a tracked file comes from.
@@ -57,11 +94,13 @@ data World = World
     -- ^ Steps registered since the last build, newest first.
     , worldPrints :: [Registered]
     -- ^ Steps whose stdout is printed (or captured by a group), newest first.
+    , worldCapturing :: Bool
+    -- ^ Inside a group whose stdout is redirected or piped.
     }
     deriving stock (Eq, Show)
 
 emptyWorld :: FilePath -> World
-emptyWorld cwd = World cwd Map.empty [] []
+emptyWorld cwd = World cwd Map.empty [] [] False
 
 -- | The absolute, normalised key of a path as written on a line.
 worldKey :: World -> FilePath -> FilePath

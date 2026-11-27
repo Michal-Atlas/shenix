@@ -30,6 +30,8 @@ data Config = Config
     , configSystem :: Text
     -- ^ @SHENIX_SYSTEM@: the derivation system (default: this host).
     , configVerbosity :: Verbosity
+    , configDryRun :: Bool
+    -- ^ @--dry-run@: register and explain, but build nothing.
     }
     deriving stock (Eq, Show)
 
@@ -47,6 +49,7 @@ envFrom env verbosity =
         , configLinkFarm = nonEmpty "SHENIX_PATH"
         , configSystem = maybe hostSystem T.pack (nonEmpty "SHENIX_SYSTEM")
         , configVerbosity = verbosity
+        , configDryRun = False
         }
   where
     nonEmpty key = lookup key env >>= \v -> if null v then Nothing else Just v

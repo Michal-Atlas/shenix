@@ -4,13 +4,14 @@ module Shenix.Run (
     StepInputs (..),
     registerStep,
     buildBatch,
+    dryRun,
     rootSpec,
     registerGroup,
     groupSpec,
     deliver,
 ) where
 
-import Control.Monad (forM_, when)
+import Control.Monad (filterM, forM_, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Except (ExceptT (..), except)
 import Data.Aeson (encode)
@@ -21,9 +22,11 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
 import Shenix.Builder (StepEnv (..), builderScript)
 import Shenix.Config (Config (..), physicalPath)
 import Shenix.Derivation (DrvSpec (..), derivationJson, drvNameFor)
+import Shenix.DryRun (reachable, renderDryRun)
 import Shenix.Error (ShenixError (..))
 import Shenix.Import (ensureInStore)
 import Shenix.Link (Link (..), applyLink)
@@ -49,7 +52,15 @@ data StepInputs = StepInputs
     -- ^ Marked paths as written, with their content.
     , inputAppendTo :: Maybe Source
     -- ^ For @>>@: the content the step's stdout is appended to.
+    , inputStdoutUse :: StdoutUse
     }
+
+-- | The inputs of a step, as recorded for explaining it.
+describeInputs :: StepInputs -> [Input]
+describeInputs i =
+    [Input ReadsStdin s | Just s <- [inputStdin i]]
+        ++ [Input (ReadsFile p) s | (p, s) <- inputReads i]
+        ++ [Input (AppendsTo f) s | Just s <- [inputAppendTo i], StdoutToFile _ f <- [inputStdoutUse i]]
 
 registerStep :: Config -> StepPlan -> StepInputs -> App Registered
 registerStep cfg step inputs = do
@@ -61,7 +72,7 @@ registerStep cfg step inputs = do
     ExceptT (ensureInStore cfg (drvSrcs spec))
     drv <- addDerivation cfg spec
     out <- ExceptT (runNix cfg (NixDerivationShow drv) "") >>= except . outPathFromShow
-    pure (Registered cmd drv out)
+    pure (Registered cmd drv out (describeInputs inputs) (stepWrites step) (inputStdoutUse inputs))
 
 stepSpec :: Config -> Toolchain -> StepPlan -> StepInputs -> DrvSpec
 stepSpec cfg tc step inputs =
@@ -123,14 +134,18 @@ rootSpec cfg tc steps prints =
 {- | A group's derivation: @$out/stdout@ is the previous content of a @>>@
 target (if any) followed by the stdout its lines did not redirect.
 -}
-registerGroup :: Config -> [Registered] -> Maybe Source -> App Registered
-registerGroup cfg captured previous = do
+registerGroup :: Config -> [Registered] -> Maybe Source -> StdoutUse -> App Registered
+registerGroup cfg captured previous use = do
     tc <- ExceptT (resolveToolchain cfg ["cat"])
     let spec = groupSpec cfg tc captured previous
     ExceptT (ensureInStore cfg (drvSrcs spec))
     drv <- addDerivation cfg spec
     out <- ExceptT (runNix cfg (NixDerivationShow drv) "") >>= except . outPathFromShow
-    pure (Registered (Command "{...}" []) drv out)
+    pure (Registered (Command "{...}" []) drv out inputs [] use)
+  where
+    inputs =
+        [Input (AppendsTo f) s | Just s <- [previous], StdoutToFile _ f <- [use]]
+            ++ [Input Collects (stdoutSource r) | r <- captured]
 
 groupSpec :: Config -> Toolchain -> [Registered] -> Maybe Source -> DrvSpec
 groupSpec cfg tc captured previous =
@@ -157,6 +172,14 @@ catScript tc prelude dest files =
     concatenation
         | null files = ": > " <> dest
         | otherwise = "cat -- " <> T.unwords (map (bashQuote . T.pack) files) <> " > " <> dest
+
+-- | Print what the batch would do, without building anything.
+dryRun :: Config -> World -> App ()
+dryRun cfg world = do
+    let steps = reachable (batchSteps world)
+    valid <- liftIO (filterM (isValidPath cfg . registeredOut) steps)
+    let cached r = registeredDrv r `elem` map registeredDrv valid
+    liftIO (TIO.putStr (renderDryRun (configVerbosity cfg) cached world))
 
 -- | With the @steps@ flag, say which steps are cached before building.
 reportCache :: Config -> [Registered] -> App ()

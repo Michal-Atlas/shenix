@@ -8,14 +8,14 @@ import Shenix.Run (groupSpec, rootSpec)
 import Shenix.StorePath (StorePath (..))
 import Shenix.Syntax (Command (..))
 import Shenix.Verbosity (quiet)
-import Shenix.World (Origin (..), Registered (..), Source (..))
+import Shenix.World (Origin (..), Registered (..), Source (..), registered)
 import Test.Hspec
 
 toolchain :: Toolchain
 toolchain = Toolchain "/nix/store/b-bash/bin/bash" ["/nix/store/c-coreutils/bin"] [StorePath "/nix/store/b-bash"] []
 
 step :: String -> Registered
-step n = Registered (Command (T.pack n) []) (StorePath ("/nix/store/d-" <> n <> ".drv")) (StorePath ("/nix/store/o-" <> n))
+step n = registered (Command (T.pack n) []) (StorePath ("/nix/store/d-" <> n <> ".drv")) (StorePath ("/nix/store/o-" <> n))
 
 script :: DrvSpec -> T.Text
 script = T.unwords . drvArgs
