@@ -149,6 +149,13 @@ printf 'echo héllo\n' > utf8.shx
 check "UTF-8 scripts run under the C locale" test "$(LC_ALL=C LANG=C run_shenix utf8.shx)" = "héllo"
 check "UTF-8 -c text and file names work under the C locale" \
   test "$(LC_ALL=C LANG=C run_shenix -c 'echo héllo > ü.txt; cat <*ü.txt'):$(cat ü.txt)" = "héllo:héllo"
+check "a 101-iteration loop prints every iteration" \
+  test "$(run_shenix -c 'for i in {0..100}; do echo 200; done' | grep -c '^200$')" = 101
+run_shenix -c 'for i in {1..20}; do echo $i >> ordered; done'
+check "a '>>' chain keeps its order under concurrent registration" test "$(cat ordered)" = "$(seq 1 20)"
+rc=0; run_shenix -c 'for i in {1..8}; do echo $i > many$i; done; false > bad' 2>/dev/null || rc=$?
+check "one failing step among many independent ones fails the script" test "$rc" = 1
+check "and nothing is linked" test ! -e many1 -a ! -L many1 -a ! -L bad
 printf 'echo one\necho two > f2\necho three | tr a-z A-Z\ncat <*f2\n' > concat.shx
 check "script stdout concatenates every unredirected stdout" \
   test "$(run_shenix concat.shx)" = "$(printf 'one\nTHREE\ntwo')"

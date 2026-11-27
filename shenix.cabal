@@ -33,6 +33,7 @@ library
     Shenix.Link
     Shenix.Nix
     Shenix.Parser
+    Shenix.Pending
     Shenix.Plan
     Shenix.Progress
     Shenix.Quote
@@ -83,6 +84,7 @@ test-suite spec
     Shenix.LinkSpec
     Shenix.NixSpec
     Shenix.ParserSpec
+    Shenix.PendingSpec
     Shenix.PlanSpec
     Shenix.ProgressSpec
     Shenix.QuoteSpec

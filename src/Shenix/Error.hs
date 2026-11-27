@@ -36,6 +36,8 @@ data ShenixError
       UnexpectedNixOutput Text
     | -- | The @cd@ builtin could not enter a directory.
       CdFailed FilePath
+    | -- | Something went wrong that should not have (a bug in shenix).
+      InternalError Text
     | -- | Creating a link into the working directory failed.
       LinkFailed FilePath Text
     deriving stock (Eq, Show)
@@ -77,6 +79,7 @@ describe = \case
     BuildFailed drv -> "pipeline failed while building " <> T.pack drv
     UnexpectedNixOutput out -> "unexpected output from nix: " <> out
     CdFailed dir -> "cd: cannot enter " <> T.pack dir
+    InternalError msg -> "internal error: " <> msg
     LinkFailed path why -> "cannot link " <> T.pack path <> ": " <> why
 
 position :: Location -> Text

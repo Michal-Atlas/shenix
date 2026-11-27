@@ -10,18 +10,22 @@ module Shenix.Interp (
     runInterp,
 ) where
 
+import Control.Monad (when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
-import Control.Monad.Trans.State.Strict (StateT, get, gets, modify, runStateT)
+import Control.Monad.Trans.State.Strict (StateT, get, gets, modify, runStateT, state)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Text (Text)
 import Shenix.Config (Config (..))
 import Shenix.Error (ShenixError (..))
 import Shenix.Import (Imported (..), importPath)
 import Shenix.Plan (Plan (..), StdinFrom (..), StepPlan (..), planPipeline)
 import Shenix.Progress (Event (..), emit)
+import Shenix.Resolve (Toolchain (..), resolveToolchain)
 import Shenix.Run (App, StepInputs (..), buildBatch, deliver, dryRun, registerGroup, registerStep)
 import Shenix.Syntax
 import Shenix.World
@@ -66,7 +70,9 @@ interpretGroup cfg body output = do
     modify (\w -> w{worldPrints = worldPrints outer, worldCapturing = worldCapturing outer})
     previous <- appendedTo cfg (groupRedirect output)
     use <- stdoutUse (groupRedirect output) (case output of ToPipeline _ -> True; _ -> False)
-    reg <- lift (registerGroup cfg captured previous use)
+    tc <- toolchainFor cfg []
+    rid <- freshId
+    reg <- liftIO (registerGroup cfg tc rid captured previous use)
     modify (recordStep reg [])
     case output of
         ToFile r -> modify (recordStdout reg (Just (redirectPath r)))
@@ -132,9 +138,28 @@ interpretSteps cfg stdin lastOut (step :| rest) = case rest of
 interpretStep :: Config -> Maybe Source -> (Maybe Source, StdoutUse) -> StepPlan -> Interp Registered
 interpretStep cfg stdin (previous, use) step = do
     reads' <- traverse (\p -> (p,) <$> readTracked cfg p) (stepReads step)
-    reg <- lift (registerStep cfg step (StepInputs stdin reads' previous use))
+    tc <- toolchainFor cfg [commandName (stepCommand step)]
+    rid <- freshId
+    reg <- liftIO (registerStep cfg tc rid step (StepInputs stdin reads' previous use))
     modify (recordStep reg (stepWrites step))
     pure reg
+
+{- | The tools for a step (plus the builder's own), resolved once per run:
+@[]@ means just @cat@, for group and root derivations. PATH cannot change
+while a script is interpreted.
+-}
+toolchainFor :: Config -> [Text] -> Interp Toolchain
+toolchainFor cfg cmds =
+    gets (Map.lookup cmds . worldToolchains) >>= \case
+        Just tc -> pure tc
+        Nothing -> do
+            tc <- lift (ExceptT (resolveToolchain cfg (if null cmds then ["cat"] else cmds)))
+            mapM_ (\(c, bin) -> when (c `elem` cmds) (emit cfg (EvResolved c bin))) (toolchainResolved tc)
+            modify (\w -> w{worldToolchains = Map.insert cmds tc (worldToolchains w)})
+            pure tc
+
+freshId :: Interp Int
+freshId = state nextId
 
 -- | The last writer's version of a file, or else the file on disk.
 readTracked :: Config -> FilePath -> Interp Source
@@ -143,9 +168,9 @@ readTracked cfg path =
         Just src -> src <$ reportReuse src
         Nothing -> gets (`worldKey` path) >>= lift . importFromDisk cfg path
   where
-    reportReuse src = case sourceOrigin src of
-        FromStep r -> emit cfg (EvReused path (registeredCommand r))
-        FromDisk _ -> pure ()
+    reportReuse = \case
+        FromStep r _ -> emit cfg (EvReused path (registeredCommand r))
+        FromDisk _ _ -> pure ()
 
 importFromDisk :: Config -> FilePath -> FilePath -> App Source
 importFromDisk cfg shown key = do
@@ -155,7 +180,7 @@ importFromDisk cfg shown key = do
         else do
             imp <- ExceptT (importPath cfg key)
             emit cfg (EvImported shown (importedRoot imp) (importedKind imp))
-            pure (Source (importedPath imp) (FromDisk (importedRoot imp)))
+            pure (FromDisk (importedPath imp) (importedRoot imp))
 
 -- | Build everything registered since the last build, then deliver it.
 finish :: Config -> Interp ()
@@ -164,5 +189,7 @@ finish cfg = do
     case batchSteps world of
         [] -> pure ()
         _ | configDryRun cfg -> lift (dryRun cfg world)
-        _ -> lift (buildBatch cfg world >>= deliver cfg world)
+        _ -> do
+            tc <- toolchainFor cfg []
+            lift (buildBatch cfg tc world >>= deliver cfg world)
     modify startBatch

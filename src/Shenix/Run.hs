@@ -1,25 +1,28 @@
--- | Registering derivations for steps, building the batch, delivering results.
+{- | Registering derivations for steps (in the background), building the
+batch, delivering results.
+-}
 module Shenix.Run (
     App,
     StepInputs (..),
     registerStep,
+    registerGroup,
     buildBatch,
     dryRun,
     rootSpec,
-    registerGroup,
     groupSpec,
     deliver,
 ) where
 
-import Control.Monad (filterM, forM_, when)
+import Control.Monad (forM_, when)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Trans.Except (ExceptT (..), except)
+import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT)
 import Data.Aeson (encode)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.List (nub)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (maybeToList)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
@@ -31,10 +34,11 @@ import Shenix.Error (ShenixError (..))
 import Shenix.Import (ensureInStore)
 import Shenix.Link (Link (..), applyLink)
 import Shenix.Nix (NixCmd (..), isValidPath, outPathFromShow, runNix, runNixBuild)
+import Shenix.Pending (forConcurrently, spawn)
 import Shenix.Plan (StepPlan (..), stepArgv)
 import Shenix.Progress (Event (..), StepStatus (..), emit)
 import Shenix.Quote (bashQuote)
-import Shenix.Resolve (Toolchain (..), resolveToolchain)
+import Shenix.Resolve (Toolchain (..))
 import Shenix.StorePath (StorePath (..), storeRootOf)
 import Shenix.Syntax (Command (..))
 import Shenix.Verbosity (VerboseFlag (..), has)
@@ -45,7 +49,7 @@ import System.IO (hFlush, stdout)
 
 type App = ExceptT ShenixError IO
 
--- | What a step reads, already resolved against the world.
+-- | What a step reads, as tracked by the world.
 data StepInputs = StepInputs
     { inputStdin :: Maybe Source
     , inputReads :: [(FilePath, Source)]
@@ -55,6 +59,13 @@ data StepInputs = StepInputs
     , inputStdoutUse :: StdoutUse
     }
 
+-- | A step's inputs once their writers have been registered.
+data ResolvedInputs = ResolvedInputs
+    { resolvedStdin :: Maybe ResolvedSource
+    , resolvedReads :: [(FilePath, ResolvedSource)]
+    , resolvedAppendTo :: Maybe ResolvedSource
+    }
+
 -- | The inputs of a step, as recorded for explaining it.
 describeInputs :: StepInputs -> [Input]
 describeInputs i =
@@ -62,106 +73,118 @@ describeInputs i =
         ++ [Input (ReadsFile p) s | (p, s) <- inputReads i]
         ++ [Input (AppendsTo f) s | Just s <- [inputAppendTo i], StdoutToFile _ f <- [inputStdoutUse i]]
 
-registerStep :: Config -> StepPlan -> StepInputs -> App Registered
-registerStep cfg step inputs = do
-    let cmd = stepCommand step
-    tc <- ExceptT (resolveToolchain cfg [commandName cmd])
-    forM_ (toolchainResolved tc) $ \(c, bin) ->
-        when (c == commandName cmd) (emit cfg (EvResolved c bin))
-    let spec = stepSpec cfg tc step inputs
+{- | Start registering a step and return at once. The background job waits
+for the steps it reads from, then asks Nix to add the derivation.
+-}
+registerStep :: Config -> Toolchain -> Int -> StepPlan -> StepInputs -> IO Registered
+registerStep cfg tc rid step inputs = do
+    paths <- spawn (configJobs cfg) (resolveInputs inputs) (runExceptT . addStep cfg . stepSpec cfg tc step)
+    pure (Registered rid (stepCommand step) paths (describeInputs inputs) (stepWrites step) (inputStdoutUse inputs))
+
+resolveInputs :: StepInputs -> IO (Either ShenixError ResolvedInputs)
+resolveInputs i =
+    runExceptT $
+        ResolvedInputs
+            <$> traverse resolve (inputStdin i)
+            <*> traverse (traverse resolve) (inputReads i)
+            <*> traverse resolve (inputAppendTo i)
+  where
+    resolve = ExceptT . resolveSource
+
+-- | Add a derivation and ask Nix for its output path.
+addStep :: Config -> DrvSpec -> App StepPaths
+addStep cfg spec = do
     ExceptT (ensureInStore cfg (drvSrcs spec))
     drv <- addDerivation cfg spec
     out <- ExceptT (runNix cfg (NixDerivationShow drv) "") >>= except . outPathFromShow
-    pure (Registered cmd drv out (describeInputs inputs) (stepWrites step) (inputStdoutUse inputs))
-
-stepSpec :: Config -> Toolchain -> StepPlan -> StepInputs -> DrvSpec
-stepSpec cfg tc step inputs =
-    DrvSpec
-        { drvName = drvNameFor (commandName (stepCommand step))
-        , drvSystem = configSystem cfg
-        , drvBuilder = toolchainBash tc
-        , drvArgs = ["-c", builderScript env]
-        , drvSrcs = nub (toolchainSrcs tc ++ concatMap sourceSrcs sources)
-        , drvInputDrvs = nub (concatMap sourceDrvs sources)
-        }
-  where
-    reads' = inputReads inputs
-    sources = maybeToList (inputStdin inputs) ++ maybeToList (inputAppendTo inputs) ++ map snd reads'
-    absolute = Map.fromList [(p, sourcePath s) | (p, s) <- reads', isAbsolute p]
-    staged = [(p, sourcePath s) | (p, s) <- reads', not (isAbsolute p)]
-    argv = stepArgv absolute (stepCommand step)
-    env =
-        StepEnv
-            { envBinDirs = toolchainBinDirs tc
-            , envArgv = argv
-            , envStdin = sourcePath <$> inputStdin inputs
-            , envAppendTo = sourcePath <$> inputAppendTo inputs
-            , envStaged = staged
-            , envOutputs = stepWrites step
-            }
+    pure (StepPaths drv out)
 
 addDerivation :: Config -> DrvSpec -> App StorePath
 addDerivation cfg spec = do
     out <- ExceptT (runNix cfg NixDerivationAdd (LBS.toStrict (encode (derivationJson spec))))
     except (storeRootOf (T.unpack out))
 
-{- | Register the root derivation and realise it with a single @nix build@.
-Its output is the script's stdout; it depends on every step of the batch,
-so the written files are built too. Returns the root's output path.
--}
-buildBatch :: Config -> World -> App StorePath
-buildBatch cfg world = do
-    let steps = batchSteps world
-    reportCache cfg steps
-    tc <- ExceptT (resolveToolchain cfg ["cat"])
-    root <- addDerivation cfg (rootSpec cfg tc steps (batchPrints world))
-    ExceptT (runNixBuild cfg root)
-
-{- | The concatenation of every unredirected stdout, in order, like the
-output of a classic shell script.
--}
-rootSpec :: Config -> Toolchain -> [Registered] -> [Registered] -> DrvSpec
-rootSpec cfg tc steps prints =
+stepSpec :: Config -> Toolchain -> StepPlan -> ResolvedInputs -> DrvSpec
+stepSpec cfg tc step inputs =
     DrvSpec
-        { drvName = "shenix-script"
+        { drvName = drvNameFor (commandName (stepCommand step))
         , drvSystem = configSystem cfg
         , drvBuilder = toolchainBash tc
-        , drvArgs = ["-c", catScript tc [] "\"$out\"" (map stdoutOf prints)]
-        , drvSrcs = toolchainSrcs tc
-        , drvInputDrvs = nub (map registeredDrv steps)
+        , drvArgs = ["-c", builderScript env]
+        , drvSrcs = nub (toolchainSrcs tc ++ concatMap resolvedSrcs sources)
+        , drvInputDrvs = nub (concatMap resolvedDrvs sources)
         }
-
-{- | A group's derivation: @$out/stdout@ is the previous content of a @>>@
-target (if any) followed by the stdout its lines did not redirect.
--}
-registerGroup :: Config -> [Registered] -> Maybe Source -> StdoutUse -> App Registered
-registerGroup cfg captured previous use = do
-    tc <- ExceptT (resolveToolchain cfg ["cat"])
-    let spec = groupSpec cfg tc captured previous
-    ExceptT (ensureInStore cfg (drvSrcs spec))
-    drv <- addDerivation cfg spec
-    out <- ExceptT (runNix cfg (NixDerivationShow drv) "") >>= except . outPathFromShow
-    pure (Registered (Command "{...}" []) drv out inputs [] use)
   where
+    reads' = resolvedReads inputs
+    sources = maybeToList (resolvedStdin inputs) ++ maybeToList (resolvedAppendTo inputs) ++ map snd reads'
+    absolute = Map.fromList [(p, resolvedPath s) | (p, s) <- reads', isAbsolute p]
+    staged = [(p, resolvedPath s) | (p, s) <- reads', not (isAbsolute p)]
+    env =
+        StepEnv
+            { envBinDirs = toolchainBinDirs tc
+            , envArgv = stepArgv absolute (stepCommand step)
+            , envStdin = resolvedPath <$> resolvedStdin inputs
+            , envAppendTo = resolvedPath <$> resolvedAppendTo inputs
+            , envStaged = staged
+            , envOutputs = stepWrites step
+            }
+
+{- | Start registering a group's derivation: @$out/stdout@ is the previous
+content of a @>>@ target (if any) followed by the captured stdout.
+-}
+registerGroup :: Config -> Toolchain -> Int -> [Registered] -> Maybe Source -> StdoutUse -> IO Registered
+registerGroup cfg tc rid captured previous use = do
+    paths <- spawn (configJobs cfg) prepare (runExceptT . addStep cfg . uncurry (groupSpec cfg tc))
+    pure (Registered rid (Command "{...}" []) paths inputs [] use)
+  where
+    prepare = runExceptT ((,) <$> traverse resolve previous <*> traverse (resolve . stdoutSource) captured)
+    resolve = ExceptT . resolveSource
     inputs =
         [Input (AppendsTo f) s | Just s <- [previous], StdoutToFile _ f <- [use]]
             ++ [Input Collects (stdoutSource r) | r <- captured]
 
-groupSpec :: Config -> Toolchain -> [Registered] -> Maybe Source -> DrvSpec
-groupSpec cfg tc captured previous =
+groupSpec :: Config -> Toolchain -> Maybe ResolvedSource -> [ResolvedSource] -> DrvSpec
+groupSpec cfg tc previous captured =
     DrvSpec
         { drvName = "shenix-group"
         , drvSystem = configSystem cfg
         , drvBuilder = toolchainBash tc
-        , drvArgs = ["-c", catScript tc ["mkdir -p \"$out/files\""] "\"$out/stdout\"" files]
-        , drvSrcs = nub (toolchainSrcs tc ++ concatMap sourceSrcs (maybeToList previous))
-        , drvInputDrvs = nub (map registeredDrv captured ++ concatMap sourceDrvs (maybeToList previous))
+        , drvArgs = ["-c", catScript tc ["mkdir -p \"$out/files\""] "\"$out/stdout\"" (map resolvedPath sources)]
+        , drvSrcs = nub (toolchainSrcs tc ++ concatMap resolvedSrcs sources)
+        , drvInputDrvs = nub (concatMap resolvedDrvs sources)
         }
   where
-    files = map sourcePath (maybeToList previous) ++ map stdoutOf captured
+    sources = maybeToList previous ++ captured
 
-stdoutOf :: Registered -> FilePath
-stdoutOf r = unStorePath (registeredOut r) </> "stdout"
+-- | Nix's answers for steps, in order; the first failure in script order wins.
+awaitAll :: [Registered] -> App [StepPaths]
+awaitAll = traverse (ExceptT . awaitPaths)
+
+{- | Register the root derivation and realise it with a single @nix build@.
+Its output is the script's stdout; it depends on every step of the batch,
+so the written files are built too. Returns the root's output path.
+-}
+buildBatch :: Config -> Toolchain -> World -> App StorePath
+buildBatch cfg tc world = do
+    paths <- awaitAll (batchSteps world)
+    prints <- awaitAll (batchPrints world)
+    reportCache cfg (zip (batchSteps world) paths)
+    root <- addDerivation cfg (rootSpec cfg tc (map pathsDrv paths) (map pathsOut prints))
+    ExceptT (runNixBuild cfg root)
+
+{- | The concatenation of every unredirected stdout, in order, like the
+output of a classic shell script. It depends on every step's derivation.
+-}
+rootSpec :: Config -> Toolchain -> [StorePath] -> [StorePath] -> DrvSpec
+rootSpec cfg tc drvs printed =
+    DrvSpec
+        { drvName = "shenix-script"
+        , drvSystem = configSystem cfg
+        , drvBuilder = toolchainBash tc
+        , drvArgs = ["-c", catScript tc [] "\"$out\"" [unStorePath out </> "stdout" | out <- printed]]
+        , drvSrcs = toolchainSrcs tc
+        , drvInputDrvs = nub drvs
+        }
 
 -- | A bash script concatenating files into @dest@ (empty when there are none).
 catScript :: Toolchain -> [Text] -> Text -> [FilePath] -> Text
@@ -173,28 +196,38 @@ catScript tc prelude dest files =
         | null files = ": > " <> dest
         | otherwise = "cat -- " <> T.unwords (map (bashQuote . T.pack) files) <> " > " <> dest
 
+-- | Which of these outputs already exist, asking Nix once per distinct path.
+validOutputs :: Config -> [StorePath] -> App (Set.Set StorePath)
+validOutputs cfg outs = do
+    checked <- ExceptT (forConcurrently (configJobs cfg) (nub outs) (\o -> Right . (o,) <$> isValidPath cfg o))
+    pure (Set.fromList [o | (o, True) <- checked])
+
 -- | Print what the batch would do, without building anything.
 dryRun :: Config -> World -> App ()
 dryRun cfg world = do
     let steps = reachable (batchSteps world)
-    valid <- liftIO (filterM (isValidPath cfg . registeredOut) steps)
-    let cached r = registeredDrv r `elem` map registeredDrv valid
-    liftIO (TIO.putStr (renderDryRun (configVerbosity cfg) cached world))
+    paths <- awaitAll steps
+    valid <- validOutputs cfg (map pathsOut paths)
+    let byId = Map.fromList (zip (map registeredId steps) paths)
+        pathsOf r = Map.lookup (registeredId r) byId
+        cached r = maybe False ((`Set.member` valid) . pathsOut) (pathsOf r)
+    liftIO (TIO.putStr (renderDryRun (configVerbosity cfg) cached pathsOf world))
 
 -- | With the @steps@ flag, say which steps are cached before building.
-reportCache :: Config -> [Registered] -> App ()
-reportCache cfg steps = when (has ShowSteps (configVerbosity cfg)) $ forM_ steps $ \r -> do
-    valid <- liftIO (isValidPath cfg (registeredOut r))
-    let status = if valid then StepCached else StepTodo
-    emit cfg (EvStep (registeredCommand r) status (registeredOut r))
+reportCache :: Config -> [(Registered, StepPaths)] -> App ()
+reportCache cfg steps = when (has ShowSteps (configVerbosity cfg)) $ do
+    valid <- validOutputs cfg (map (pathsOut . snd) steps)
+    forM_ steps $ \(r, paths) -> do
+        let status = if pathsOut paths `Set.member` valid then StepCached else StepTodo
+        emit cfg (EvStep (registeredCommand r) status (pathsOut paths))
 
 -- | After a successful build: print the script's stdout, then link written files.
 deliver :: Config -> World -> StorePath -> App ()
 deliver cfg world (StorePath root) = do
-    liftIO (printStdout (onDisk root))
-    forM_ (pendingLinks world) $ \(path, file) -> linkIfPresent cfg world (Link path (onDisk file))
-  where
-    onDisk = physicalPath cfg
+    liftIO (printStdout (physicalPath cfg root))
+    forM_ (pendingLinks world) $ \(path, src) -> do
+        file <- ExceptT (resolveSource src)
+        linkIfPresent cfg world (Link path (physicalPath cfg (resolvedPath file)))
 
 linkIfPresent :: Config -> World -> Link -> App ()
 linkIfPresent cfg world link = do

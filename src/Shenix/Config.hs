@@ -12,6 +12,7 @@ import Data.List (stripPrefix)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Shenix.Pending (Jobs, newJobs, unboundedJobs)
 import Shenix.Verbosity (Verbosity)
 import System.Environment (getEnvironment)
 import System.Info (arch, os)
@@ -32,11 +33,20 @@ data Config = Config
     , configVerbosity :: Verbosity
     , configDryRun :: Bool
     -- ^ @--dry-run@: register and explain, but build nothing.
+    , configJobs :: Jobs
+    -- ^ How many nix invocations may run at once.
     }
     deriving stock (Eq, Show)
 
 loadConfig :: Verbosity -> IO Config
-loadConfig verbosity = flip envFrom verbosity <$> getEnvironment
+loadConfig verbosity = do
+    cfg <- flip envFrom verbosity <$> getEnvironment
+    jobs <- newJobs concurrentNix
+    pure cfg{configJobs = jobs}
+
+-- | Independent steps are registered with up to this many nix processes at once.
+concurrentNix :: Int
+concurrentNix = 8
 
 -- | Pure construction from an environment, for testing.
 envFrom :: [(String, String)] -> Verbosity -> Config
@@ -50,6 +60,7 @@ envFrom env verbosity =
         , configSystem = maybe hostSystem T.pack (nonEmpty "SHENIX_SYSTEM")
         , configVerbosity = verbosity
         , configDryRun = False
+        , configJobs = unboundedJobs
         }
   where
     nonEmpty key = lookup key env >>= \v -> if null v then Nothing else Just v

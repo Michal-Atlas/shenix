@@ -19,10 +19,10 @@ import Shenix.World
 import System.FilePath (makeRelative)
 
 {- | Render the batch. @cached@ says whether a step's output already exists;
-@cwd@ is used to show the files that would be linked relative to it.
+@pathsOf@ gives the paths Nix assigned (shown with the @paths@ flag).
 -}
-renderDryRun :: Verbosity -> (Registered -> Bool) -> World -> Text
-renderDryRun v cached world = T.unlines (summary : rootLine : tree ++ links)
+renderDryRun :: Verbosity -> (Registered -> Bool) -> (Registered -> Maybe StepPaths) -> World -> Text
+renderDryRun v cached pathsOf world = T.unlines (summary : rootLine : tree ++ links)
   where
     steps = batchSteps world
     toBuild = length (filter (not . cached) steps)
@@ -35,19 +35,19 @@ renderDryRun v cached world = T.unlines (summary : rootLine : tree ++ links)
             <> showT toBuild
             <> " to build; nothing was run"
     rootLine = "script (prints the stdout of " <> count (length (batchPrints world)) "step" <> ")"
-    tree = evalState (renderChildren v cached "" (sinks steps)) Set.empty
+    tree = evalState (renderChildren (Style v cached pathsOf) "" (sinks steps)) Set.empty
     linked = [T.pack (makeRelative (worldCwd world) p) | (p, _) <- pendingLinks world]
     links = ["would link: " <> T.intercalate ", " linked | not (null linked)]
 
 -- | Steps nothing else in the batch depends on: the roots of the tree.
 sinks :: [Registered] -> [Registered]
-sinks steps = [r | r <- steps, registeredDrv r `notElem` consumed]
+sinks steps = [r | r <- steps, r `notElem` consumed]
   where
-    consumed = [registeredDrv p | r <- steps, p <- producers r]
+    consumed = [p | r <- steps, p <- producers r]
 
 -- | The steps whose outputs a step reads, in input order.
 producers :: Registered -> [Registered]
-producers r = nub [p | Input _ (Source _ (FromStep p)) <- registeredInputs r]
+producers r = nub [p | Input _ (FromStep p _) <- registeredInputs r]
 
 -- | Every step a set of steps depends on, themselves included.
 reachable :: [Registered] -> [Registered]
@@ -55,40 +55,49 @@ reachable = go Set.empty
   where
     go _ [] = []
     go seen (r : rest)
-        | registeredDrv r `Set.member` seen = go seen rest
-        | otherwise = r : go (Set.insert (registeredDrv r) seen) (producers r ++ rest)
+        | registeredId r `Set.member` seen = go seen rest
+        | otherwise = r : go (Set.insert (registeredId r) seen) (producers r ++ rest)
 
-type Render = State (Set StorePath)
+-- | How to draw steps: verbosity, cache status and paths.
+data Style = Style
+    { styleVerbosity :: Verbosity
+    , styleCached :: Registered -> Bool
+    , stylePaths :: Registered -> Maybe StepPaths
+    }
 
-renderChildren :: Verbosity -> (Registered -> Bool) -> Text -> [Registered] -> Render [Text]
-renderChildren v cached indent rs = concat <$> traverse child (zip [1 :: Int ..] rs)
+-- | Steps already drawn, by id.
+type Render = State (Set Int)
+
+renderChildren :: Style -> Text -> [Registered] -> Render [Text]
+renderChildren style indent rs = concat <$> traverse child (zip [1 :: Int ..] rs)
   where
     child (i, r)
-        | i == length rs = renderNode v cached (indent <> "└── ") (indent <> "    ") r
-        | otherwise = renderNode v cached (indent <> "├── ") (indent <> "│   ") r
+        | i == length rs = renderNode style (indent <> "└── ") (indent <> "    ") r
+        | otherwise = renderNode style (indent <> "├── ") (indent <> "│   ") r
 
 -- | A step, its details, and (unless shown already) the steps it reads from.
-renderNode :: Verbosity -> (Registered -> Bool) -> Text -> Text -> Registered -> Render [Text]
-renderNode v cached lead indent r = do
-    seen <- gets (Set.member (registeredDrv r))
-    modify (Set.insert (registeredDrv r))
-    let header = lead <> statusTag (cached r) <> " " <> renderCommand (registeredCommand r)
+renderNode :: Style -> Text -> Text -> Registered -> Render [Text]
+renderNode style lead indent r = do
+    seen <- gets (Set.member (registeredId r))
+    modify (Set.insert (registeredId r))
+    let header = lead <> statusTag (styleCached style r) <> " " <> renderCommand (registeredCommand r)
         children = producers r
         detailIndent = indent <> if null children then "  " else "│ "
     if seen
         then pure [header <> "  (shown above)"]
-        else (header :) . (map (detailIndent <>) (details v r) ++) <$> renderChildren v cached indent children
+        else (header :) . (map (detailIndent <>) (details style r) ++) <$> renderChildren style indent children
 
 statusTag :: Bool -> Text
 statusTag isCached = if isCached then "[cached]" else "[todo]"
 
-details :: Verbosity -> Registered -> [Text]
-details v r = map (describeInput v) (registeredInputs r) ++ outputs ++ paths
+details :: Style -> Registered -> [Text]
+details style r = map (describeInput v) (registeredInputs r) ++ outputs ++ paths
   where
+    v = styleVerbosity style
     outputs = describeStdout (registeredStdout r) : ["→ writes " <> T.pack f | f <- registeredWrites r]
-    paths
-        | has ShowPaths v = ["drv: " <> T.pack (unStorePath (registeredDrv r)), "out: " <> T.pack (unStorePath (registeredOut r))]
-        | otherwise = []
+    paths = case stylePaths style r of
+        Just p | has ShowPaths v -> ["drv: " <> T.pack (unStorePath (pathsDrv p)), "out: " <> T.pack (unStorePath (pathsOut p))]
+        _ -> []
 
 describeInput :: Verbosity -> Input -> Text
 describeInput v (Input role src) = "← " <> what <> " " <> origin
@@ -98,9 +107,9 @@ describeInput v (Input role src) = "← " <> what <> " " <> origin
         ReadsFile f -> "reads " <> T.pack f
         AppendsTo f -> "appends to " <> T.pack f <> ", currently"
         Collects -> "collects stdout"
-    origin = case sourceOrigin src of
-        FromStep p -> "from: " <> renderCommand (registeredCommand p)
-        FromDisk _ -> "from disk" <> if has ShowPaths v then " (" <> T.pack (sourcePath src) <> ")" else ""
+    origin = case src of
+        FromStep p _ -> "from: " <> renderCommand (registeredCommand p)
+        FromDisk file _ -> "from disk" <> if has ShowPaths v then " (" <> T.pack file <> ")" else ""
 
 describeStdout :: StdoutUse -> Text
 describeStdout = \case

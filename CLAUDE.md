@@ -35,7 +35,10 @@ the user-facing semantics.
 - `Parser` (tokens with offsets, statements, located errors) → `Syntax` → `Expand`
   (for unrolling, braces, variables) → `Line`s.
 - `Interp`: a `StateT World` fold over lines; `World` tracks the last writer of
-  each file, pending steps and prints.
+  each file, pending steps and prints. Interpretation never waits for Nix:
+  each step is registered by a background job (`Pending`) that first waits for
+  the steps it reads from, then runs `nix derivation add`/`show` under a limit
+  of 8 concurrent jobs (`Config.configJobs`). `finish` awaits them in order.
 - `Plan` (per-pipeline steps, marked reads/writes), `Builder` (sandbox bash
   script), `Derivation` (JSON), `Run` (registration, root/group derivations,
   build, delivery), `Nix` (CLI invocations), `DryRun` (dependency tree).

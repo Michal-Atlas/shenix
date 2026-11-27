@@ -7,6 +7,7 @@ import Shenix.ExpandSpec qualified
 import Shenix.LinkSpec qualified
 import Shenix.NixSpec qualified
 import Shenix.ParserSpec qualified
+import Shenix.PendingSpec qualified
 import Shenix.PlanSpec qualified
 import Shenix.ProgressSpec qualified
 import Shenix.QuoteSpec qualified
@@ -25,6 +26,7 @@ main = hspec $ do
     describe "Link" Shenix.LinkSpec.spec
     describe "Nix" Shenix.NixSpec.spec
     describe "Parser" Shenix.ParserSpec.spec
+    describe "Pending" Shenix.PendingSpec.spec
     describe "Plan" Shenix.PlanSpec.spec
     describe "Progress" Shenix.ProgressSpec.spec
     describe "Quote" Shenix.QuoteSpec.spec

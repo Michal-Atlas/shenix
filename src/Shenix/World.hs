@@ -6,15 +6,17 @@ module Shenix.World (
     Input (..),
     InputRole (..),
     StdoutUse (..),
+    StepPaths (..),
     registered,
-    Origin (..),
+    awaitPaths,
     Source (..),
+    ResolvedSource (..),
+    resolveSource,
     World (..),
     emptyWorld,
     worldKey,
     lookupWriter,
-    sourceSrcs,
-    sourceDrvs,
+    nextId,
     stdoutSource,
     recordStep,
     recordStdout,
@@ -26,26 +28,48 @@ module Shenix.World (
 
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import Shenix.Error (ShenixError)
+import Shenix.Pending (Pending, await, ready)
+import Shenix.Resolve (Toolchain)
 import Shenix.StorePath (StorePath (..))
 import Shenix.Syntax (Command, RedirectMode)
 import System.FilePath (joinPath, splitDirectories, (</>))
 
--- | A step registered with Nix (not necessarily built yet).
+-- | The paths Nix gave a registered step.
+data StepPaths = StepPaths
+    { pathsDrv :: StorePath
+    , pathsOut :: StorePath
+    }
+    deriving stock (Eq, Show)
+
+{- | A step registered with Nix, or being registered: its paths arrive when
+Nix has answered. Steps are identified by their id.
+-}
 data Registered = Registered
-    { registeredCommand :: Command
-    , registeredDrv :: StorePath
-    , registeredOut :: StorePath
+    { registeredId :: Int
+    , registeredCommand :: Command
+    , registeredPaths :: Pending StepPaths
     , registeredInputs :: [Input]
     -- ^ What it reads, for explaining the dependency tree.
     , registeredWrites :: [FilePath]
     -- ^ Files it writes (@>*@, @<*>@).
     , registeredStdout :: StdoutUse
     }
-    deriving stock (Eq, Show)
 
--- | A registered step with no recorded inputs or outputs.
-registered :: Command -> StorePath -> StorePath -> Registered
-registered cmd drv out = Registered cmd drv out [] [] StdoutPrinted
+instance Eq Registered where
+    a == b = registeredId a == registeredId b
+
+instance Show Registered where
+    show r = "Registered #" <> show (registeredId r) <> " " <> show (registeredCommand r)
+
+-- | A registered step with known paths and no recorded inputs or outputs.
+registered :: Int -> Command -> StorePath -> StorePath -> Registered
+registered rid cmd drv out = Registered rid cmd (ready (StepPaths drv out)) [] [] StdoutPrinted
+
+-- | Wait for Nix's answer for a step.
+awaitPaths :: Registered -> IO (Either ShenixError StepPaths)
+awaitPaths = await . registeredPaths
 
 data Input = Input
     { inputRole :: InputRole
@@ -72,19 +96,28 @@ data StdoutUse
     deriving stock (Eq, Show)
 
 -- | Where the content of a tracked file comes from.
-data Origin
-    = -- | Imported from disk: the store path to add to @inputSrcs@.
-      FromDisk StorePath
-    | -- | Written by a step: its derivation goes into @inputDrvs@.
-      FromStep Registered
+data Source
+    = -- | Imported from disk: the store file and the store path it lives in.
+      FromDisk FilePath StorePath
+    | -- | Written by a step: a path inside its output (e.g. @stdout@).
+      FromStep Registered FilePath
     deriving stock (Eq, Show)
 
--- | A file in the store (logical path) and its origin.
-data Source = Source
-    { sourcePath :: FilePath
-    , sourceOrigin :: Origin
+-- | A source with the store paths it needs, once its writer is registered.
+data ResolvedSource = ResolvedSource
+    { resolvedPath :: FilePath
+    , resolvedSrcs :: [StorePath]
+    , resolvedDrvs :: [StorePath]
     }
     deriving stock (Eq, Show)
+
+-- | Wait for a source's writer (if any) and give its store location.
+resolveSource :: Source -> IO (Either ShenixError ResolvedSource)
+resolveSource = \case
+    FromDisk file root -> pure (Right (ResolvedSource file [root] []))
+    FromStep r sub -> fmap (fromPaths sub) <$> awaitPaths r
+  where
+    fromPaths sub paths = ResolvedSource (unStorePath (pathsOut paths) </> sub) [] [pathsDrv paths]
 
 data World = World
     { worldCwd :: FilePath
@@ -96,11 +129,18 @@ data World = World
     -- ^ Steps whose stdout is printed (or captured by a group), newest first.
     , worldCapturing :: Bool
     -- ^ Inside a group whose stdout is redirected or piped.
+    , worldNextId :: Int
+    , worldToolchains :: Map [Text] Toolchain
+    -- ^ Resolved tools by command list; PATH cannot change during a run.
     }
     deriving stock (Eq, Show)
 
 emptyWorld :: FilePath -> World
-emptyWorld cwd = World cwd Map.empty [] [] False
+emptyWorld cwd = World cwd Map.empty [] [] False 1 Map.empty
+
+-- | Allocate the id of the next step.
+nextId :: World -> (Int, World)
+nextId world = (worldNextId world, world{worldNextId = worldNextId world + 1})
 
 -- | The absolute, normalised key of a path as written on a line.
 worldKey :: World -> FilePath -> FilePath
@@ -113,18 +153,8 @@ worldKey world p = joinPath (foldl step [] (splitDirectories (worldCwd world </>
 lookupWriter :: World -> FilePath -> Maybe Source
 lookupWriter world p = Map.lookup (worldKey world p) (worldWriters world)
 
-sourceSrcs :: Source -> [StorePath]
-sourceSrcs src = case sourceOrigin src of
-    FromDisk root -> [root]
-    FromStep _ -> []
-
-sourceDrvs :: Source -> [StorePath]
-sourceDrvs src = case sourceOrigin src of
-    FromDisk _ -> []
-    FromStep r -> [registeredDrv r]
-
 stdoutSource :: Registered -> Source
-stdoutSource r = Source (unStorePath (registeredOut r) </> "stdout") (FromStep r)
+stdoutSource r = FromStep r "stdout"
 
 -- | A step was registered; it writes the given (relative) paths.
 recordStep :: Registered -> [FilePath] -> World -> World
@@ -134,7 +164,7 @@ recordStep r writes world =
         , worldSteps = r : worldSteps world
         }
   where
-    write p = Map.insert (worldKey world p) (Source (unStorePath (registeredOut r) </> "files" </> p) (FromStep r))
+    write p = Map.insert (worldKey world p) (FromStep r ("files" </> p))
 
 -- | A line ended: its stdout goes to @> file@, or is printed.
 recordStdout :: Registered -> Maybe FilePath -> World -> World
@@ -148,12 +178,11 @@ batchSteps = reverse . worldSteps
 batchPrints :: World -> [Registered]
 batchPrints = reverse . worldPrints
 
--- | Files written by steps of the current batch: (absolute path, store file).
-pendingLinks :: World -> [(FilePath, FilePath)]
+-- | Files written by steps of the current batch: (absolute path, content).
+pendingLinks :: World -> [(FilePath, Source)]
 pendingLinks world =
-    [ (path, sourcePath src)
-    | (path, src) <- Map.toList (worldWriters world)
-    , FromStep r <- [sourceOrigin src]
+    [ (path, src)
+    | (path, src@(FromStep r _)) <- Map.toList (worldWriters world)
     , r `elem` worldSteps world
     ]
 
