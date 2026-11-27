@@ -37,7 +37,11 @@ marker is removed from the command that actually runs.
 | `>*path` | output  | the command must create `path` (relative); it is linked back into the working directory |
 | `<*>path`| modified | staged like `<*`, collected like `>*` |
 
-`< file` reads like `<*file`; `> file` writes the step's stdout to `file`.
+`< file` reads like `<*file`; `> file` writes the step's stdout to `file`;
+`>> file` appends it to `file`'s current content (from its last writer, or
+the disk), creating the file if needed. In a loop,
+`for i in {1..3}; do echo $i >> log; done` makes each iteration depend on the
+previous one.
 `grep nix <*/etc/passwd` reads the host's file; plain `grep nix /etc/passwd`
 reads the sandbox's.
 
@@ -60,6 +64,25 @@ line by line without building anything:
 If any step fails, the whole script fails: nothing is printed or linked and the
 exit code is 1. `exit N` stops interpreting; what came before is built and the
 script exits with `N`.
+
+Brace expansion works as in bash and happens before variables are expanded:
+`{a,b}`, nested `{a,b{1,2}}`, sequences `{1..10}`, `{10..1}`, `{1..10..3}`,
+`{a..e}`, zero-padded `{01..10}`, with prefixes and suffixes (`f{1,2}.txt`).
+Quoted braces and non-brace text like `{a}` or `{}` stay literal. A marked
+word expands to several marked files (`<*f{1,2}` is `<*f1 <*f2`); a redirection
+target must stay a single word.
+
+Parse errors point at the problem:
+
+```console
+$ shenix -c 'echo hi > > out'
+shenix: parse error at 1:11: '>' must be followed by a file name, found '>' (write '>>' without a space to append)
+  1 | echo hi > > out
+    |           ^
+```
+
+Unsupported shell syntax (`&&`, `||`, `&`, `( )`, backticks, `2>`) is
+reported as such rather than misread.
 
 `for NAME in WORDS; do …; done` unrolls into one copy of the body per word,
 with `$NAME` / `${NAME}` expanded (not inside single quotes). Iterations see

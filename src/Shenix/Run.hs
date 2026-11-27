@@ -44,6 +44,8 @@ data StepInputs = StepInputs
     { inputStdin :: Maybe Source
     , inputReads :: [(FilePath, Source)]
     -- ^ Marked paths as written, with their content.
+    , inputAppendTo :: Maybe Source
+    -- ^ For @>>@: the content the step's stdout is appended to.
     }
 
 registerStep :: Config -> StepPlan -> StepInputs -> App Registered
@@ -70,11 +72,19 @@ stepSpec cfg tc step inputs =
         }
   where
     reads' = inputReads inputs
-    sources = maybeToList (inputStdin inputs) ++ map snd reads'
+    sources = maybeToList (inputStdin inputs) ++ maybeToList (inputAppendTo inputs) ++ map snd reads'
     absolute = Map.fromList [(p, sourcePath s) | (p, s) <- reads', isAbsolute p]
     staged = [(p, sourcePath s) | (p, s) <- reads', not (isAbsolute p)]
     argv = stepArgv absolute (stepCommand step)
-    env = StepEnv (toolchainBinDirs tc) argv (sourcePath <$> inputStdin inputs) staged (stepWrites step)
+    env =
+        StepEnv
+            { envBinDirs = toolchainBinDirs tc
+            , envArgv = argv
+            , envStdin = sourcePath <$> inputStdin inputs
+            , envAppendTo = sourcePath <$> inputAppendTo inputs
+            , envStaged = staged
+            , envOutputs = stepWrites step
+            }
 
 addDerivation :: Config -> DrvSpec -> App StorePath
 addDerivation cfg spec = do

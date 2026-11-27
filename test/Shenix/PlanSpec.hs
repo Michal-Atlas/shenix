@@ -8,7 +8,7 @@ import Shenix.Plan
 import Shenix.Syntax
 import Test.Hspec
 
-pipeline :: [Command] -> Maybe FilePath -> Maybe FilePath -> Pipeline
+pipeline :: [Command] -> Maybe FilePath -> Maybe Redirect -> Pipeline
 pipeline (c : cs) = Pipeline (c :| cs)
 pipeline [] = Pipeline (Command "true" [] :| [])
 

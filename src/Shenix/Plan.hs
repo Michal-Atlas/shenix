@@ -42,7 +42,7 @@ data StepPlan = StepPlan
 
 data Plan = Plan
     { planSteps :: NonEmpty StepPlan
-    , planStdout :: Maybe FilePath
+    , planStdout :: Maybe Redirect
     }
     deriving stock (Eq, Show)
 

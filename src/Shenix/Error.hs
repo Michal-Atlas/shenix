@@ -1,6 +1,8 @@
 -- | Every failure shenix can report, as one explicit sum type.
 module Shenix.Error (
     ShenixError (..),
+    Location (..),
+    locate,
     renderError,
 ) where
 
@@ -10,6 +12,10 @@ import Data.Text qualified as T
 data ShenixError
     = -- | The input line could not be parsed.
       ParseError Text
+    | -- | A syntax error at a known place in the source.
+      SyntaxError Location Text
+    | -- | A word that must be one word expanded to several (or none).
+      AmbiguousExpansion Text Int
     | -- | The input ended inside a construct, e.g. a @for@ without @done@.
       ParseIncomplete Text
     | -- | A @$name@ with no enclosing @for@ binding it.
@@ -34,12 +40,33 @@ data ShenixError
       LinkFailed FilePath Text
     deriving stock (Eq, Show)
 
+-- | Where in the source something happened.
+data Location = Location
+    { locLine :: Int
+    , locColumn :: Int
+    , locSourceLine :: Text
+    }
+    deriving stock (Eq, Show)
+
+-- | The location of a character offset in a source text.
+locate :: Text -> Int -> Location
+locate src offset = Location (length before) (T.length current + 1) (current <> T.takeWhile (/= '\n') rest)
+  where
+    (consumed, rest) = T.splitAt offset src
+    before = T.splitOn "\n" consumed
+    current = case reverse before of
+        line : _ -> line
+        [] -> ""
+
 renderError :: ShenixError -> Text
 renderError = ("shenix: " <>) . describe
 
 describe :: ShenixError -> Text
 describe = \case
     ParseError msg -> "parse error: " <> msg
+    SyntaxError loc msg -> "parse error at " <> position loc <> ": " <> msg <> "\n" <> excerpt loc
+    AmbiguousExpansion word n ->
+        word <> " must be a single word, but expands to " <> T.pack (show n) <> " words"
     ParseIncomplete what -> "parse error: unexpected end of input, " <> what
     UnboundVariable name -> "unbound variable: $" <> name
     MissingInput path -> "input not found: " <> T.pack path
@@ -51,3 +78,17 @@ describe = \case
     UnexpectedNixOutput out -> "unexpected output from nix: " <> out
     CdFailed dir -> "cd: cannot enter " <> T.pack dir
     LinkFailed path why -> "cannot link " <> T.pack path <> ": " <> why
+
+position :: Location -> Text
+position loc = T.pack (show (locLine loc)) <> ":" <> T.pack (show (locColumn loc))
+
+-- | The offending line with a caret under the column.
+excerpt :: Location -> Text
+excerpt loc =
+    T.intercalate
+        "\n"
+        [ "  " <> gutter <> " | " <> locSourceLine loc
+        , "  " <> T.replicate (T.length gutter) " " <> " | " <> T.replicate (locColumn loc - 1) " " <> "^"
+        ]
+  where
+    gutter = T.pack (show (locLine loc))

@@ -24,7 +24,26 @@ spec = describe "expandScript" $ do
             `shouldBe` Right [[ArgText "echo", ArgText t] | t <- ["1a", "1b", "2a", "2b"]]
     it "expands variables inside marked paths and redirections" $
         expand "for f in a; do cat <*$f > ${f}.out; done"
-            `shouldBe` Right [LinePipeline (Pipeline (pure (Command "cat" [ArgFile MarkIn "a"])) Nothing (Just "a.out"))]
+            `shouldBe` Right [LinePipeline (Pipeline (pure (Command "cat" [ArgFile MarkIn "a"])) Nothing (Just (Redirect Truncate "a.out")))]
+    it "expands braces into several arguments" $
+        argvs <$> expand "echo a{1,2}b {x..z} {3..1} {1..7..3} {08..10}"
+            `shouldBe` Right [ArgText "echo" : map ArgText ["a1b", "a2b", "x", "y", "z", "3", "2", "1", "1", "4", "7", "08", "09", "10"]]
+    it "expands nested braces in order" $
+        argvs <$> expand "echo {a,b{1,2}}{x,y}"
+            `shouldBe` Right [ArgText "echo" : map ArgText ["ax", "ay", "b1x", "b1y", "b2x", "b2y"]]
+    it "keeps empty alternatives" $
+        argvs <$> expand "echo f{,.bak}" `shouldBe` Right [map ArgText ["echo", "f", "f.bak"]]
+    it "reads non-brace expressions literally, as bash does" $
+        argvs <$> expand "echo {a} {} '{1,2}' \"{1..2}\" {1..}"
+            `shouldBe` Right [map ArgText ["echo", "{a}", "{}", "{1,2}", "{1..2}", "{1..}"]]
+    it "expands braces in loop lists and marked files" $
+        argvs <$> expand "for i in {1..2}; do cat <*f$i{a,b}; done"
+            `shouldBe` Right [[ArgText "cat", ArgFile MarkIn "f1a", ArgFile MarkIn "f1b"], [ArgText "cat", ArgFile MarkIn "f2a", ArgFile MarkIn "f2b"]]
+    it "rejects a file name that expands to several words" $
+        expand "echo x > {a,b}" `shouldBe` Left (AmbiguousExpansion "a file name {a,b}" 2)
+    it "parses '>>' as append" $
+        expand "echo run >> log.txt"
+            `shouldBe` Right [LinePipeline (Pipeline (pure (Command "echo" [ArgText "run"])) Nothing (Just (Redirect Append "log.txt")))]
     it "leaves single-quoted variables alone" $
         argvs <$> expand "for i in 1; do echo '$i'; done"
             `shouldBe` Right [[ArgText "echo", ArgText "$i"]]

@@ -5,7 +5,7 @@ module Shenix.Builder (
 ) where
 
 import Data.List (intercalate)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Shenix.Quote (bashQuote)
@@ -17,6 +17,8 @@ data StepEnv = StepEnv
     , envArgv :: [Text]
     -- ^ The command and its arguments, markers already removed.
     , envStdin :: Maybe FilePath
+    , envAppendTo :: Maybe FilePath
+    -- ^ Content that stdout is appended to (@>>@).
     , envStaged :: [(FilePath, FilePath)]
     -- ^ (relative destination, absolute source)
     , envOutputs :: [FilePath]
@@ -29,7 +31,8 @@ builderScript env =
         ( preamble (envBinDirs env)
             ++ map stageLine (envStaged env)
             ++ map outputDirLine (envOutputs env)
-            ++ [commandLine (envArgv env) (envStdin env)]
+            ++ map appendLine (maybe [] pure (envAppendTo env))
+            ++ [commandLine (envArgv env) (envStdin env) (envAppendTo env)]
             ++ map collectLine (envOutputs env)
         )
 
@@ -51,11 +54,16 @@ stageLine (dest, src) =
 outputDirLine :: FilePath -> Text
 outputDirLine p = "mkdir -p " <> quote (takeDirectory p)
 
-commandLine :: [Text] -> Maybe FilePath -> Text
-commandLine argv stdin =
+-- | Start stdout from the previous content of a @>>@ target.
+appendLine :: FilePath -> Text
+appendLine previous = "cp -L " <> quote previous <> " \"$out/stdout\" && chmod u+w \"$out/stdout\""
+
+commandLine :: [Text] -> Maybe FilePath -> Maybe FilePath -> Text
+commandLine argv stdin appendTo =
     T.unwords (map bashQuote argv)
         <> (" < " <> quote (fromMaybe "/dev/null" stdin))
-        <> " > \"$out/stdout\""
+        <> (if isJust appendTo then " >> " else " > ")
+        <> "\"$out/stdout\""
 
 -- | Declared outputs must exist; a missing one fails the step.
 collectLine :: FilePath -> Text

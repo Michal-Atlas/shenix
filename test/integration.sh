@@ -112,6 +112,20 @@ check "a failing line fails the whole script" test "$rc" = 1
 check "a failed script links nothing" test ! -e one -a ! -L one
 rc=0; out=$(run_shenix -c 'echo before; exit 3; echo after' 2>/dev/null) || rc=$?
 check "exit stops the script with its code" test "$rc:$out" = "3:before"
+run_shenix -c 'echo "run" >> created.txt; echo "run" >> created.txt'
+check "'>>' creates a missing file and appends" test "$(cat created.txt)" = "$(printf 'run\nrun')"
+echo old > existing.txt
+run_shenix -c 'echo new >> existing.txt'
+check "'>>' appends to a file on disk" test "$(cat existing.txt)" = "$(printf 'old\nnew')"
+run_shenix -c 'for i in {1..3}; do echo "line $i" >> loop.txt; done'
+check "'>>' in a loop chains iterations" test "$(cat loop.txt)" = "$(printf 'line 1\nline 2\nline 3')"
+check "brace expansion" test "$(run_shenix -c 'echo {1,2,3} {1..10..3} f{a,b}.txt')" = "1 2 3 1 4 7 10 fa.txt fb.txt"
+rc=0; err=$(run_shenix -c $'echo ok\necho hi > > out' 2>&1 >/dev/null) || rc=$?
+check "parse errors exit 1" test "$rc" = 1
+check "parse errors show line, column and a caret" \
+  test "$(head -1 <<<"$err")" = "shenix: parse error at 2:11: '>' must be followed by a file name, found '>' (write '>>' without a space to append)"
+check "parse errors quote the source line" grep -qF '  2 | echo hi > > out' <<<"$err"
+check "a parse error builds nothing" test ! -e out -a ! -L out
 printf 'echo one\necho two > f2\necho three | tr a-z A-Z\ncat <*f2\n' > concat.shx
 check "script stdout concatenates every unredirected stdout" \
   test "$(run_shenix concat.shx)" = "$(printf 'one\nTHREE\ntwo')"

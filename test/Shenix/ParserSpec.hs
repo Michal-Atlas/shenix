@@ -2,7 +2,7 @@ module Shenix.ParserSpec (spec) where
 
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
-import Shenix.Error (ShenixError (..))
+import Shenix.Error (Location (..), ShenixError (..))
 import Shenix.Parser
 import Shenix.Syntax
 import Test.Hspec
@@ -17,11 +17,17 @@ cmd :: Text -> [RawArg] -> RawCommand
 cmd name = RawCommand (lit name)
 
 simple :: [RawCommand] -> Maybe ShellWord -> Maybe ShellWord -> Statement
-simple (c : cs) i o = StPipeline (RawPipeline (c :| cs) i o)
+simple (c : cs) i o = StPipeline (RawPipeline (c :| cs) i ((Truncate,) <$> o))
 simple [] _ _ = StExit Nothing
 
 isParseError :: Either ShenixError b -> Bool
 isParseError = either (const True) (const False)
+
+-- | The line, column and message of a located syntax error.
+syntaxError :: Either ShenixError b -> Maybe (Int, Int, Text)
+syntaxError = \case
+    Left (SyntaxError loc msg) -> Just (locLine loc, locColumn loc, msg)
+    _ -> Nothing
 
 isIncomplete :: Either ShenixError b -> Bool
 isIncomplete = \case
@@ -48,6 +54,12 @@ spec = do
             tokenize "a$ $" `shouldBe` Right [TokWord (lit "a$"), TokWord (lit "$")]
         it "keeps backslashes that escape nothing in double quotes, as bash does" $
             tokenize "\"a\\nb\\\\c\"" `shouldBe` Right [TokWord (lit "a\\nb\\c")]
+        it "reads '>>' as one append operator" $
+            tokenize "a >> b" `shouldBe` Right [TokWord (lit "a"), TokAppend, TokWord (lit "b")]
+        it "reads brace expressions" $
+            tokenize "x{a,b}" `shouldBe` Right [TokWord (ShellWord [Literal "x", Braces [[Literal "a"], [Literal "b"]]])]
+        it "recognises unsupported operators" $
+            tokenize "a && b 2>e" `shouldBe` Right [TokWord (lit "a"), TokUnsupported "&&", TokWord (lit "b"), TokUnsupported "2>", TokOut, TokWord (lit "e")]
         it "turns ';' and newlines into separators and drops comments" $
             tokenize "a; b # note\nc" `shouldBe` Right [TokWord (lit "a"), TokSep, TokWord (lit "b"), TokSep, TokWord (lit "c")]
         it "rejects an unterminated quote" $
@@ -79,6 +91,22 @@ spec = do
             parseScript "for i in 1 2; do" `shouldSatisfy` isIncomplete
             parseScript "for i in 1 2; do echo $i" `shouldSatisfy` isIncomplete
             parseScript "for i in 1 2" `shouldSatisfy` isIncomplete
+        it "parses '>>' redirections" $
+            parseScript "echo \"run\" >> log.txt"
+                `shouldBe` Right [StPipeline (RawPipeline (cmd "echo" [RawPlain (lit "run")] :| []) Nothing (Just (Append, lit "log.txt")))]
+        it "locates errors by line and column" $
+            syntaxError (parseScript "echo ok\necho hi > > out")
+                `shouldBe` Just (2, 11, "'>' must be followed by a file name, found '>' (write '>>' without a space to append)")
+        it "explains misplaced redirections" $
+            syntaxError (parseScript "sort | uniq < f")
+                `shouldBe` Just (1, 13, "'<' can only feed the first command of a pipeline; use '<*file' to give a later command a file")
+        it "points at a missing command next to its pipe" $ do
+            syntaxError (parseScript "a | | b") `shouldBe` Just (1, 5, "missing command before '|'")
+            syntaxError (parseScript "a |") `shouldBe` Just (1, 3, "missing command after '|'")
+        it "rejects unsupported syntax with a hint" $
+            fmap (\(l, c, _) -> (l, c)) (syntaxError (parseScript "echo a && echo b")) `shouldBe` Just (1, 8)
+        it "explains a malformed for loop" $
+            syntaxError (parseScript "for i a b; do echo; done") `shouldBe` Just (1, 7, "expected 'in' after 'for i', found 'a'")
         it "rejects a marked command name" $
             parseScript "<*a b" `shouldSatisfy` isParseError
         it "rejects '<' after the first command" $
@@ -89,5 +117,5 @@ spec = do
             parseScript "a | | b" `shouldSatisfy` isParseError
         it "rejects duplicate redirections" $
             parseScript "a > x > y" `shouldSatisfy` isParseError
-        it "rejects a stray 'done'" $
+        it "treats 'done' outside a loop as a command" $
             parseScript "done" `shouldBe` Right [simple [cmd "done" []] Nothing Nothing]

@@ -6,6 +6,8 @@ module Shenix.Syntax (
     VarName (..),
     WordPart (..),
     ShellWord (..),
+    RedirectMode (..),
+    Redirect (..),
     Marker (..),
     RawArg (..),
     RawCommand (..),
@@ -13,6 +15,7 @@ module Shenix.Syntax (
     Statement (..),
     literalWord,
     plainWord,
+    renderShellWord,
 
     -- * Expanded
     Argument (..),
@@ -37,6 +40,8 @@ data WordPart
     = Literal Text
     | -- | @$name@ or @${name}@
       Variable VarName
+    | -- | @{a,b}@ or @{1..3}@: one alternative per expanded word
+      Braces [[WordPart]]
     deriving stock (Eq, Show)
 
 -- | A word as written, before variable expansion.
@@ -65,7 +70,17 @@ data RawCommand = RawCommand
 data RawPipeline = RawPipeline
     { rawSteps :: NonEmpty RawCommand
     , rawStdin :: Maybe ShellWord
-    , rawStdout :: Maybe ShellWord
+    , rawStdout :: Maybe (RedirectMode, ShellWord)
+    }
+    deriving stock (Eq, Show)
+
+-- | @>@ replaces the file, @>>@ appends to its previous content.
+data RedirectMode = Truncate | Append
+    deriving stock (Eq, Show)
+
+data Redirect = Redirect
+    { redirectMode :: RedirectMode
+    , redirectPath :: FilePath
     }
     deriving stock (Eq, Show)
 
@@ -84,9 +99,19 @@ literalWord (ShellWord parts) = T.concat <$> traverse literal parts
     literal = \case
         Literal t -> Just t
         Variable _ -> Nothing
+        Braces _ -> Nothing
 
 plainWord :: Text -> ShellWord
 plainWord t = ShellWord [Literal t]
+
+-- | A word as it could be written, for messages.
+renderShellWord :: ShellWord -> Text
+renderShellWord (ShellWord parts) = T.concat (map part parts)
+  where
+    part = \case
+        Literal t -> t
+        Variable (VarName v) -> "${" <> v <> "}"
+        Braces alts -> "{" <> T.intercalate "," (map (renderShellWord . ShellWord) alts) <> "}"
 
 -- | An argument after expansion.
 data Argument
@@ -105,7 +130,7 @@ data Command = Command
 data Pipeline = Pipeline
     { pipelineSteps :: NonEmpty Command
     , pipelineStdin :: Maybe FilePath
-    , pipelineStdout :: Maybe FilePath
+    , pipelineStdout :: Maybe Redirect
     }
     deriving stock (Eq, Show)
 

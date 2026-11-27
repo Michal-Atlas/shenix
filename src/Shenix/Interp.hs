@@ -16,6 +16,7 @@ import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT, throwE)
 import Control.Monad.Trans.State.Strict (StateT, get, gets, modify, runStateT)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NE
+import Data.Maybe (isJust)
 import Shenix.Config (Config)
 import Shenix.Error (ShenixError (..))
 import Shenix.Import (Imported (..), importPath)
@@ -63,25 +64,39 @@ interpretPipeline :: Config -> Pipeline -> Interp ()
 interpretPipeline cfg pl = do
     plan <- lift (except (planPipeline pl))
     stdin <- traverse (readTracked cfg) (stdinFile (NE.head (planSteps plan)))
-    regs <- interpretSteps cfg stdin (planSteps plan)
-    modify (recordStdout (NE.last regs) (planStdout plan))
+    previous <- appendedTo cfg (planStdout plan)
+    regs <- interpretSteps cfg stdin previous (planSteps plan)
+    modify (recordStdout (NE.last regs) (redirectPath <$> planStdout plan))
   where
     stdinFile step = case stepStdin step of
         StdinFile f -> Just f
         _ -> Nothing
 
--- | Steps run in order; each one's stdout feeds the next.
-interpretSteps :: Config -> Maybe Source -> NonEmpty StepPlan -> Interp (NonEmpty Registered)
-interpretSteps cfg stdin (step :| rest) = do
-    reg <- interpretStep cfg stdin step
-    case rest of
-        [] -> pure (reg :| [])
-        next : more -> NE.cons reg <$> interpretSteps cfg (Just (stdoutSource reg)) (next :| more)
+{- | For @>>@: the file's current content (last writer, else disk). A file
+that does not exist yet is simply created, as in bash.
+-}
+appendedTo :: Config -> Maybe Redirect -> Interp (Maybe Source)
+appendedTo cfg = \case
+    Just (Redirect Append path) -> do
+        known <- gets (`lookupWriter` path)
+        onDisk <- gets (`worldKey` path) >>= liftIO . doesPathExist
+        if isJust known || onDisk then Just <$> readTracked cfg path else pure Nothing
+    _ -> pure Nothing
 
-interpretStep :: Config -> Maybe Source -> StepPlan -> Interp Registered
-interpretStep cfg stdin step = do
+{- | Steps run in order; each one's stdout feeds the next. The last step's
+stdout is appended to @previous@ when given.
+-}
+interpretSteps :: Config -> Maybe Source -> Maybe Source -> NonEmpty StepPlan -> Interp (NonEmpty Registered)
+interpretSteps cfg stdin previous (step :| rest) = case rest of
+    [] -> pure <$> interpretStep cfg stdin previous step
+    next : more -> do
+        reg <- interpretStep cfg stdin Nothing step
+        NE.cons reg <$> interpretSteps cfg (Just (stdoutSource reg)) previous (next :| more)
+
+interpretStep :: Config -> Maybe Source -> Maybe Source -> StepPlan -> Interp Registered
+interpretStep cfg stdin previous step = do
     reads' <- traverse (\p -> (p,) <$> readTracked cfg p) (stepReads step)
-    reg <- lift (registerStep cfg step (StepInputs stdin reads'))
+    reg <- lift (registerStep cfg step (StepInputs stdin reads' previous))
     modify (recordStep reg (stepWrites step))
     pure reg
 
