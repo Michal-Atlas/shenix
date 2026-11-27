@@ -4,16 +4,25 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/nix-installer-action@v23
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          # Upstream Nix rather than Determinate Nix, as before.
+          determinate: false
+      # Caches everything built in this workflow in the GitHub Actions cache,
+      # so later runs don't rebuild (or re-download) the toolchain.
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: false
+          diagnostic-endpoint: ""
       - name: Build, unit tests, hlint, fourmolu
         run: nix flake check -L
       - name: Build package
