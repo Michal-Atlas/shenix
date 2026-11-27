@@ -1,20 +1,15 @@
 -- | Linking step results back into the working directory.
 module Shenix.Link (
     Link (..),
-    plannedLinks,
     applyLink,
 ) where
 
 import Control.Exception (IOException, try)
 import Data.Either (fromRight)
-import Data.List.NonEmpty (NonEmpty)
-import Data.List.NonEmpty qualified as NE
 import Data.Text qualified as T
 import Shenix.Error (ShenixError (..))
-import Shenix.Plan (Plan (..), StepPlan (..))
-import Shenix.StorePath (StorePath (..))
 import System.Directory
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (takeDirectory)
 
 -- | A symlink @linkPath -> linkTarget@ to create.
 data Link = Link
@@ -22,17 +17,6 @@ data Link = Link
     , linkTarget :: FilePath
     }
     deriving stock (Eq, Show)
-
-{- | Links for every declared output, then for @>@. Later links win, so the
-last step to produce a path provides it.
--}
-plannedLinks :: Plan -> NonEmpty StorePath -> [Link]
-plannedLinks plan outs = concat (NE.zipWith stepLinks (planSteps plan) outs) ++ stdoutLink
-  where
-    stdoutLink = [Link f (unStorePath (NE.last outs) </> "stdout") | Just f <- [planStdout plan]]
-
-stepLinks :: StepPlan -> StorePath -> [Link]
-stepLinks step (StorePath out) = [Link p (out </> "files" </> p) | p <- stepOutputs step]
 
 -- | Create the link, replacing a previous file or link at that path.
 applyLink :: Link -> IO (Either ShenixError ())

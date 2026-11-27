@@ -3,43 +3,45 @@ module Shenix.PlanSpec (spec) where
 import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
+import Shenix.Error (ShenixError (..))
 import Shenix.Plan
 import Shenix.Syntax
 import Test.Hspec
 
--- | A host where the given relative paths exist and no absolute file does.
-cwd :: [FilePath] -> HostView
-cwd existing = HostView (`elem` existing) (const False)
+pipeline :: [Command] -> Maybe FilePath -> Maybe FilePath -> Pipeline
+pipeline (c : cs) = Pipeline (c :| cs)
+pipeline [] = Pipeline (Command "true" [] :| [])
 
-plan :: [FilePath] -> [Command] -> Maybe FilePath -> Maybe FilePath -> [StepPlan]
-plan existing (c : cs) i o = toList (planSteps (planPipeline (cwd existing) (Pipeline (c :| cs) i o)))
-plan _ [] _ _ = []
+steps :: Pipeline -> Either ShenixError [StepPlan]
+steps = fmap (toList . planSteps) . planPipeline
+
+isInvalid :: Either ShenixError b -> Bool
+isInvalid = \case
+    Left (InvalidPath _ _) -> True
+    _ -> False
 
 spec :: Spec
 spec = describe "planPipeline" $ do
     it "chains stdin through the steps" $
-        map stepStdin (plan [] [Command "a" [], Command "b" [], Command "c" []] (Just "in") Nothing)
-            `shouldBe` [StdinInput "in", StdinPrevious, StdinPrevious]
+        map stepStdin <$> steps (pipeline [Command "a" [], Command "b" []] (Just "in") Nothing)
+            `shouldBe` Right [StdinFile "in", StdinPrevious]
     it "reads /dev/null without '<'" $
-        map stepStdin (plan [] [Command "a" []] Nothing Nothing) `shouldBe` [StdinNone]
-    it "numbers steps from one" $
-        map stepIndex (plan [] [Command "a" [], Command "b" []] Nothing Nothing) `shouldBe` [1, 2]
-    it "stages existing files and expects missing ones as outputs" $ do
-        let steps = plan ["in"] [Command "cp" ["./in", "./out"]] Nothing Nothing
-        map stepStaged steps `shouldBe` [[Staged "in" FromCwd]]
-        map stepOutputs steps `shouldBe` [["out"]]
-    it "stages a file produced by an earlier step" $ do
-        let steps = plan [] [Command "touch" ["./f"], Command "cat" ["./f"]] Nothing Nothing
-        map stepStaged steps `shouldBe` [[], [Staged "f" (FromStep 1)]]
-    it "lists working-directory inputs" $ do
-        let p = planPipeline (cwd ["x/y"]) (Pipeline (Command "cat" ["x/y"] :| []) (Just "in") Nothing)
-        cwdInputs p `shouldBe` ["in", "x/y"]
-    it "imports absolute arguments that are host files" $ do
-        let host = HostView (const False) (== "/etc/passwd")
-            grep = Command "grep" ["nix", "/etc/passwd", "/missing"]
-            p = planPipeline host (Pipeline (grep :| []) Nothing Nothing)
-        map stepHostFiles (toList (planSteps p)) `shouldBe` [["/etc/passwd"]]
-        cwdInputs p `shouldBe` ["/etc/passwd"]
-    it "rewrites matching arguments only" $
-        rewriteArgs (Map.fromList [("/etc/passwd", "/nix/store/h-passwd")]) (Command "grep" ["/etc/passwd", "x"])
-            `shouldBe` Command "grep" ["/nix/store/h-passwd", "x"]
+        map stepStdin <$> steps (pipeline [Command "a" []] Nothing Nothing) `shouldBe` Right [StdinNone]
+    it "takes reads and writes from the markers" $ do
+        let c = Command "x" [ArgFile MarkIn "a", ArgFile MarkOut "b", ArgFile MarkInOut "c", ArgText "d"]
+        Right [s] <- pure (steps (pipeline [c] Nothing Nothing))
+        stepReads s `shouldBe` ["a", "c"]
+        stepWrites s `shouldBe` ["b", "c"]
+    it "rejects absolute outputs" $
+        steps (pipeline [Command "x" [ArgFile MarkOut "/tmp/o"]] Nothing Nothing) `shouldSatisfy` isInvalid
+    it "rejects relative paths leaving the working directory" $
+        steps (pipeline [Command "x" [ArgFile MarkIn "../up"]] Nothing Nothing) `shouldSatisfy` isInvalid
+    it "allows absolute inputs" $
+        map stepReads <$> steps (pipeline [Command "grep" [ArgText "nix", ArgFile MarkIn "/etc/passwd"]] Nothing Nothing)
+            `shouldBe` Right [["/etc/passwd"]]
+    describe "stepArgv" $ do
+        it "removes markers" $
+            stepArgv Map.empty (Command "sed" [ArgText "-i", ArgFile MarkInOut "f"]) `shouldBe` ["sed", "-i", "f"]
+        it "replaces absolute inputs by their store paths" $
+            stepArgv (Map.fromList [("/etc/passwd", "/nix/store/h-passwd")]) (Command "grep" [ArgText "nix", ArgFile MarkIn "/etc/passwd"])
+                `shouldBe` ["grep", "nix", "/nix/store/h-passwd"]

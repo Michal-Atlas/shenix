@@ -3,35 +3,76 @@
 A shell where **every step of a pipeline is a Nix derivation**.
 
 ```console
-$ shenix -c 'echo hello | tr a-z A-Z > shout'
-$ cat shout
-HELLO
-$ shenix --verbose=steps -c 'echo hello | wc -c'
+$ cat build.shx
+echo hello > greeting
+cat <*greeting | tr a-z A-Z > shout
+echo start > log
+for i in 1 2 3; do
+  sh -c "echo $i >> log" <*>log
+done
+$ shenix --verbose=steps build.shx
 [cached] echo hello
-[todo] wc -c
-6
+[todo] cat <*greeting
+[todo] tr a-z A-Z
+[cached] echo start
+[cached] sh -c 'echo 1 >> log' <*>log
+[cached] sh -c 'echo 2 >> log' <*>log
+[cached] sh -c 'echo 3 >> log' <*>log
+$ cat shout log
+HELLO
+start
+1
+2
+3
 ```
 
-## Semantics
+## Files are explicit
 
-* `a | b | c` registers one derivation per command (`nix derivation add`); each
-  step reads the previous step's `$out/stdout` as stdin and depends on it via
-  `inputDrvs`. The last one is built with `nix build`, so unchanged prefixes are
-  reused from earlier runs.
-* A non-zero exit of any step fails its build; nothing is linked and the shell
-  returns 1.
-* `< file` adds `file` to the store (or reuses it if it already is a store path,
-  e.g. an earlier `>` result) and feeds it to the first step.
-* `> file` symlinks `file` to the last step's `stdout`. Without `>`, stdout is
-  printed.
-* Arguments that look like relative paths (`./foo`, `dir/bar`) are detected:
-  existing ones are copied into the step's sandbox, missing ones are treated as
-  outputs (their parent directories are created), collected into
-  `$out/files/…` and symlinked back into the working directory. Later steps naming the same path see the earlier step's version.
-* Absolute arguments naming regular files on the host (`grep nix /etc/passwd`)
-  are added to the store and the argument is rewritten to that store path, so
-  the command sees the host's file rather than the sandbox's. Directories and
-  devices (e.g. `/dev/null`) are left alone and resolve inside the sandbox.
+Arguments are passed to the command verbatim unless they carry a marker. The
+marker is removed from the command that actually runs.
+
+| Marker   | Meaning | In the sandbox |
+|----------|---------|----------------|
+| `<*path` | input   | the last version written by an earlier command, otherwise the file from the real world; staged at `path` (an absolute `path` is replaced by its store path) |
+| `>*path` | output  | the command must create `path` (relative); it is linked back into the working directory |
+| `<*>path`| modified | staged like `<*`, collected like `>*` |
+
+`< file` reads like `<*file`; `> file` writes the step's stdout to `file`.
+`grep nix <*/etc/passwd` reads the host's file; plain `grep nix /etc/passwd`
+reads the sandbox's.
+
+## Scripts: one derivation, tracked dependencies
+
+A script (`shenix FILE`, `shenix -c '…; …'`, or piped on stdin) is interpreted
+line by line without building anything:
+
+* every step of every line becomes a derivation (`nix derivation add`);
+* shenix tracks who last wrote each file. A step depends on another **only** if
+  it reads a file that step wrote, or reads its stdout through `|`. Unrelated
+  lines are independent and cache separately;
+* at the end, one root derivation depending on every step is realised by a
+  single `nix build`. Then stdout of lines without `>` is printed in order and
+  every written file is linked into the working directory.
+
+If any step fails, the whole script fails: nothing is printed or linked and the
+exit code is 1. `exit N` stops interpreting; what came before is built and the
+script exits with `N`.
+
+`for NAME in WORDS; do …; done` unrolls into one copy of the body per word,
+with `$NAME` / `${NAME}` expanded (not inside single quotes). Iterations see
+each other through files: with `<*>log`, each iteration depends on the previous
+one's version of `log`. Statements are separated by `;` or newlines; `#` starts
+a comment.
+
+The interactive shell builds each entry immediately but keeps the tracked
+writers, so later entries depend on the derivations of earlier ones. An
+unfinished `for` continues on the next line.
+
+## Pipelines
+
+* `a | b | c` registers one derivation per command; each step reads the
+  previous step's `$out/stdout` as stdin.
+* A non-zero exit of any step fails its build.
 * Builtins: `cd`, `exit`.
 * Links point into the store but are not GC roots; `nix store gc` may remove
   their targets.

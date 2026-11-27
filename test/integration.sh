@@ -21,7 +21,7 @@ check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; f
 fresh() { rm -rf "$root/$1"; mkdir -p "$root/$1"; cd "$root/$1"; }
 in_store() { [[ $(readlink "$1") == "$2"/nix/store/* ]]; }
 
-for tool in bash cp mkdir chmod tr wc touch cat grep; do
+for tool in bash cp mkdir chmod tr wc touch cat grep sed sh ls; do
   [[ $(realpath "$(command -v "$tool")") == /nix/store/* ]] ||
     { echo "$tool is not from /nix/store; run inside 'nix develop'"; exit 2; }
 done
@@ -60,27 +60,60 @@ check "'<' feeds the first step" test "$(run_shenix -c 'tr a-z A-Z < in.txt')" =
 run_shenix -c 'tr a-z A-Z < in.txt > upper'
 check "'<' accepts an earlier result" test "$(run_shenix -c 'cat < upper')" = "$(printf 'B\nA')"
 
-fresh outputs
-run_shenix -c 'touch ./out/made'
-check "detected output is linked" in_store out/made ""
+fresh markers
+run_shenix -c 'touch >*out/made'
+check ">* output is linked" in_store out/made ""
 printf 'x\n' > in.txt
-run_shenix -c 'cp ./in.txt ./copy.txt'
-check "existing input is staged" test "$(cat copy.txt)" = "$(cat in.txt)"
-run_shenix -c 'touch ./later | cat ./later > seen'
+run_shenix -c 'cp <*in.txt >*copy.txt'
+check "<* input is staged" test "$(cat copy.txt)" = "$(cat in.txt)"
+check "a file that was only read stays a regular file" test -f in.txt -a ! -L in.txt
+run_shenix -c 'touch >*later | cat <*later > seen'
 check "later step sees earlier output" test -L later -a -L seen
+echo base > f
+run_shenix -c "sed -i s/base/edited/ <*>f"
+check "<*> edits in place" test "$(cat f)" = edited
+rc=0; run_shenix -c 'true >*never' 2>/dev/null || rc=$?
+check "an output that is not created fails" test "$rc" = 1
+check "unmarked arguments are passed verbatim" test "$(run_shenix -c 'echo ./x /y')" = "./x /y"
 
 fresh host-files
 expected=$(grep 'nix' /etc/passwd || true)
 if [[ -n $expected ]]; then
-  check "grep 'nix' /etc/passwd reads the host's file" \
-    test "$(run_shenix -c "grep 'nix' /etc/passwd")" = "$expected"
+  check "grep 'nix' <*/etc/passwd reads the host's file" \
+    test "$(run_shenix -c "grep 'nix' <*/etc/passwd")" = "$expected"
 else
   echo "skip - /etc/passwd has no 'nix' line on this host"
 fi
 printf 'alpha\nnix-beta\n' > "$root/host.txt"
-check "absolute host file outside cwd is imported" \
-  test "$(run_shenix -c "grep nix $root/host.txt")" = "nix-beta"
-check "devices are left to the sandbox" test "$(run_shenix -c 'cat /dev/null')" = ""
+check "absolute <* file outside cwd is imported" \
+  test "$(run_shenix -c "grep nix <*$root/host.txt")" = "nix-beta"
+rc=0; run_shenix -c 'cat <*missing' 2>/dev/null || rc=$?
+check "a missing input is an error" test "$rc" = 1
+
+fresh scripts
+printf 'echo hi > a\ncat <*a | tr a-z A-Z\n' > two.shx
+log=$(run_shenix --verbose=nix two.shx 2>&1 >out.txt)
+check "a later line reads an earlier line's file" test "$(cat out.txt)" = HI
+check "a script runs exactly one nix build" test "$(grep -c '^\$ .* build ' <<<"$log")" = 1
+check "stdin scripts work too" test "$(printf 'echo hi > b\ntr a-z A-Z < b\n' | run_shenix)" = HI
+drvs() { grep -o '^\$ [^ ]* derivation show [^ ]*' <<<"$1" | awk '{print $NF}'; }
+deps() { "${SHENIX_NIX:-nix}" --extra-experimental-features nix-command derivation show "$1" | grep -o '"drvs":{[^}]*}'; }
+log=$(run_shenix --verbose=nix -c "echo x-$$ > p; echo y-$$ > q" 2>&1)
+check "independent lines do not depend on each other" test "$(deps "$(drvs "$log" | tail -1)")" = '"drvs":{}'
+log=$(run_shenix --verbose=nix -c "echo x-$$ > p; cat <*p" 2>&1 >/dev/null)
+check "reading a written file adds a dependency" bash -c '[[ $1 != "\"drvs\":{}" ]]' _ "$(deps "$(drvs "$log" | tail -1)")"
+echo start > log
+run_shenix -c 'for i in 1 2 3; do sh -c "echo $i >> log" <*>log; done'
+check "for iterations see the previous iteration's writes" test "$(cat log)" = "$(printf 'start\n1\n2\n3')"
+check "loop variables are not expanded in single quotes" \
+  test "$(run_shenix -c "for i in 1; do echo '\$i'; done")" = '$i'
+rc=0; run_shenix -c 'echo first > one; ls /does-not-exist' 2>/dev/null || rc=$?
+check "a failing line fails the whole script" test "$rc" = 1
+check "a failed script links nothing" test ! -e one -a ! -L one
+rc=0; out=$(run_shenix -c 'echo before; exit 3; echo after' 2>/dev/null) || rc=$?
+check "exit stops the script with its code" test "$rc:$out" = "3:before"
+log=$(run_shenix --verbose=steps two.shx 2>&1 >/dev/null)
+check "rerunning a script is fully cached" bash -c '! grep -q "^\[todo\]" <<<"$1"' _ "$log"
 
 fresh custom-store
 store="$root/store"

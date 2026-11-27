@@ -1,10 +1,27 @@
--- | The abstract syntax of a shenix input line.
+{- | The abstract syntax of shenix scripts: as parsed ('Statement', with
+variables and markers still in words) and after expansion ('Line').
+-}
 module Shenix.Syntax (
+    -- * Parsed
+    VarName (..),
+    WordPart (..),
+    ShellWord (..),
+    Marker (..),
+    RawArg (..),
+    RawCommand (..),
+    RawPipeline (..),
+    Statement (..),
+    literalWord,
+    plainWord,
+
+    -- * Expanded
+    Argument (..),
     Command (..),
     Pipeline (..),
     Builtin (..),
     Line (..),
     renderCommand,
+    markerText,
 ) where
 
 import Data.Char (isAlphaNum)
@@ -13,10 +30,74 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Shenix.Quote (bashQuote)
 
+newtype VarName = VarName {unVarName :: Text}
+    deriving stock (Eq, Ord, Show)
+
+data WordPart
+    = Literal Text
+    | -- | @$name@ or @${name}@
+      Variable VarName
+    deriving stock (Eq, Show)
+
+-- | A word as written, before variable expansion.
+newtype ShellWord = ShellWord [WordPart]
+    deriving stock (Eq, Show)
+
+-- | How a marked argument takes part in file tracking.
+data Marker
+    = -- | @<*path@: read
+      MarkIn
+    | -- | @>*path@: written
+      MarkOut
+    | -- | @<*>path@: read and written
+      MarkInOut
+    deriving stock (Eq, Show)
+
+data RawArg = RawPlain ShellWord | RawMarked Marker ShellWord
+    deriving stock (Eq, Show)
+
+data RawCommand = RawCommand
+    { rawName :: ShellWord
+    , rawArgs :: [RawArg]
+    }
+    deriving stock (Eq, Show)
+
+data RawPipeline = RawPipeline
+    { rawSteps :: NonEmpty RawCommand
+    , rawStdin :: Maybe ShellWord
+    , rawStdout :: Maybe ShellWord
+    }
+    deriving stock (Eq, Show)
+
+data Statement
+    = StPipeline RawPipeline
+    | StCd (Maybe ShellWord)
+    | StExit (Maybe ShellWord)
+    | -- | @for name in words; do body; done@
+      StFor VarName [ShellWord] [Statement]
+    deriving stock (Eq, Show)
+
+-- | The text of a word without variables, e.g. to recognise keywords.
+literalWord :: ShellWord -> Maybe Text
+literalWord (ShellWord parts) = T.concat <$> traverse literal parts
+  where
+    literal = \case
+        Literal t -> Just t
+        Variable _ -> Nothing
+
+plainWord :: Text -> ShellWord
+plainWord t = ShellWord [Literal t]
+
+-- | An argument after expansion.
+data Argument
+    = ArgText Text
+    | ArgFile Marker FilePath
+    deriving stock (Eq, Show)
+
 -- | A single program invocation: @name arg1 arg2 ...@.
 data Command = Command
     { commandName :: Text
-    , commandArgs :: [Text]
+    , commandArgs :: [Argument]
     }
     deriving stock (Eq, Show)
 
@@ -35,14 +116,24 @@ data Builtin
     deriving stock (Eq, Show)
 
 data Line
-    = LineEmpty
-    | LineBuiltin Builtin
+    = LineBuiltin Builtin
     | LinePipeline Pipeline
     deriving stock (Eq, Show)
 
--- | Render for display, quoting words that would not read back as one word.
+-- | Render for display, markers included, quoting where needed.
 renderCommand :: Command -> Text
-renderCommand (Command name args) = T.unwords (map renderWord (name : args))
+renderCommand (Command name args) = T.unwords (renderWord name : map renderArg args)
+
+renderArg :: Argument -> Text
+renderArg = \case
+    ArgText t -> renderWord t
+    ArgFile m p -> markerText m <> renderWord (T.pack p)
+
+markerText :: Marker -> Text
+markerText = \case
+    MarkIn -> "<*"
+    MarkOut -> ">*"
+    MarkInOut -> "<*>"
 
 renderWord :: Text -> Text
 renderWord w

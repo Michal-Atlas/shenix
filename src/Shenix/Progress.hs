@@ -30,6 +30,7 @@ data StepStatus = StepCached | StepTodo
 data Event
     = EvResolved Text FilePath
     | EvImported FilePath StorePath ImportKind
+    | EvReused FilePath Command
     | EvStep Command StepStatus StorePath
     | EvLinked FilePath FilePath
     deriving stock (Eq, Show)
@@ -39,6 +40,7 @@ eventFlag :: Event -> VerboseFlag
 eventFlag = \case
     EvResolved{} -> ShowResolve
     EvImported{} -> ShowInputs
+    EvReused{} -> ShowInputs
     EvStep{} -> ShowSteps
     EvLinked{} -> ShowLinks
 
@@ -46,6 +48,7 @@ renderEvent :: Verbosity -> Event -> Text
 renderEvent v = \case
     EvResolved cmd bin -> "resolve " <> cmd <> " -> " <> path v bin
     EvImported p sp kind -> "input " <> T.pack p <> " (" <> importLabel kind <> ") " <> path v (unStorePath sp)
+    EvReused p cmd -> "input " <> T.pack p <> " (written by: " <> renderCommand cmd <> ")"
     EvStep cmd st out -> statusLabel st <> " " <> renderCommand cmd <> suffix (unStorePath out)
     EvLinked from to -> "link " <> T.pack from <> " -> " <> path v to
   where

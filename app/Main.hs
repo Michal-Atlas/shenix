@@ -7,7 +7,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Options.Applicative
 import Shenix.Config (loadConfig)
-import Shenix.Repl (runCommand, runInteractive, runScript)
+import Shenix.Repl (runInteractive, runScript)
 import Shenix.Verbosity
 import System.Environment (getArgs)
 import System.Exit (exitWith)
@@ -17,6 +17,7 @@ data Options = Options
     { optLevel :: Int
     , optFlags :: [Set VerboseFlag]
     , optCommand :: Maybe String
+    , optScript :: Maybe FilePath
     }
 
 optionsP :: Parser Options
@@ -24,7 +25,8 @@ optionsP =
     Options
         <$> verboseCountP
         <*> many (option (eitherReader parseFlags) (long "verbose" <> metavar "FLAGS" <> help flagsHelp))
-        <*> optional (strOption (short 'c' <> metavar "LINE" <> help "Run one line and exit"))
+        <*> optional (strOption (short 'c' <> metavar "SCRIPT" <> help "Run a script given inline and exit"))
+        <*> optional (strArgument (metavar "FILE" <> help "Run a script file"))
 
 -- | How many times @-v@ was given.
 verboseCountP :: Parser Int
@@ -42,11 +44,12 @@ main = do
     opts <- handleParseResult (execParserPure defaultPrefs parserInfo args)
     cfg <- loadConfig (verbosityOf opts)
     interactive <- hIsTerminalDevice stdin
-    exitWith =<< case optCommand opts of
-        Just line -> runCommand cfg (T.pack line)
-        Nothing
+    exitWith =<< case (optCommand opts, optScript opts) of
+        (Just script, _) -> runScript cfg (T.pack script)
+        (Nothing, Just file) -> runScript cfg =<< TIO.readFile file
+        (Nothing, Nothing)
             | interactive -> runInteractive cfg
-            | otherwise -> runScript cfg . T.lines =<< TIO.getContents
+            | otherwise -> runScript cfg =<< TIO.getContents
 
 parserInfo :: ParserInfo Options
 parserInfo =

@@ -26,10 +26,11 @@ library
     Shenix.Config
     Shenix.Derivation
     Shenix.Error
+    Shenix.Expand
     Shenix.Import
+    Shenix.Interp
     Shenix.Link
     Shenix.Nix
-    Shenix.Outputs
     Shenix.Parser
     Shenix.Plan
     Shenix.Progress
@@ -40,6 +41,7 @@ library
     Shenix.StorePath
     Shenix.Syntax
     Shenix.Verbosity
+    Shenix.World
 
   build-depends:
     , aeson           >=2.1
@@ -75,15 +77,16 @@ test-suite spec
   other-modules:
     Shenix.BuilderSpec
     Shenix.DerivationSpec
+    Shenix.ExpandSpec
     Shenix.LinkSpec
     Shenix.NixSpec
-    Shenix.OutputsSpec
     Shenix.ParserSpec
     Shenix.PlanSpec
     Shenix.ProgressSpec
     Shenix.QuoteSpec
     Shenix.StorePathSpec
     Shenix.VerbositySpec
+    Shenix.WorldSpec
 
   build-depends:
     , aeson

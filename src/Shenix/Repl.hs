@@ -1,44 +1,78 @@
--- | The interactive loop and non-interactive script execution.
+-- | Running scripts (one build at the end) and the interactive loop.
 module Shenix.Repl (
-    runInteractive,
     runScript,
-    runCommand,
+    runInteractive,
 ) where
 
 import Control.Monad.IO.Class (liftIO)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
 import Shenix.Config (Config)
-import Shenix.Run (Outcome (..), runLine)
+import Shenix.Error (ShenixError (..), renderError)
+import Shenix.Expand (expandScript)
+import Shenix.Interp (Flow (..), finish, interpretLines, runInterp)
+import Shenix.Parser (parseScript)
+import Shenix.Syntax (Line)
+import Shenix.World (World, emptyWorld)
 import System.Console.Haskeline
+import System.Directory (getCurrentDirectory)
 import System.Exit (ExitCode (..))
+import System.IO (stderr)
 
--- | Run a single line, as for @shenix -c@.
-runCommand :: Config -> Text -> IO ExitCode
-runCommand cfg src = outcomeCode <$> runLine cfg src
+parseLines :: Text -> Either ShenixError [Line]
+parseLines src = parseScript src >>= expandScript
 
--- | Run lines in order; stop at @exit@. Returns the last exit code.
-runScript :: Config -> [Text] -> IO ExitCode
-runScript cfg = go ExitSuccess
-  where
-    go code [] = pure code
-    go _ (l : ls) =
-        runLine cfg l >>= \case
-            Stop code -> pure code
-            Continue code -> go code ls
+-- | Parse the whole script, interpret every line, then build once.
+runScript :: Config -> Text -> IO ExitCode
+runScript cfg src = case parseLines src of
+    Left err -> failWith err
+    Right ls -> do
+        world <- emptyWorld <$> getCurrentDirectory
+        result <- runInterp world (interpretLines cfg ls <* finish cfg)
+        either failWith (pure . flowCode . fst) result
 
+-- | Each entry builds right away; the world carries over between entries.
 runInteractive :: Config -> IO ExitCode
-runInteractive cfg = runInputT defaultSettings (loop ExitSuccess)
+runInteractive cfg = do
+    world <- emptyWorld <$> getCurrentDirectory
+    runInputT defaultSettings (loop world ExitSuccess)
   where
-    loop code =
-        getInputLine "shenix> " >>= \case
+    loop world code =
+        readEntry >>= \case
             Nothing -> pure code
-            Just l ->
-                liftIO (runLine cfg (T.pack l)) >>= \case
-                    Stop c -> pure c
-                    Continue c -> loop c
+            Just src -> case parseLines src of
+                Left err -> liftIO (failWith err) >>= loop world
+                Right ls ->
+                    liftIO (runEntry cfg world ls) >>= \case
+                        (_, code', True) -> pure code'
+                        (world', code', False) -> loop world' code'
 
-outcomeCode :: Outcome -> ExitCode
-outcomeCode = \case
-    Stop c -> c
-    Continue c -> c
+{- | Run one entry; returns the new world, its exit code, and whether @exit@
+was reached. On failure the previous world is kept.
+-}
+runEntry :: Config -> World -> [Line] -> IO (World, ExitCode, Bool)
+runEntry cfg world ls =
+    runInterp world (interpretLines cfg ls <* finish cfg) >>= \case
+        Left err -> (world,,False) <$> failWith err
+        Right (flow, world') -> pure (world', flowCode flow, flow /= Proceed)
+
+-- | Read lines until they form a complete entry (e.g. a @for@ with its @done@).
+readEntry :: InputT IO (Maybe Text)
+readEntry = getInputLine "shenix> " >>= traverse (continue . T.pack)
+  where
+    continue acc = case parseScript acc of
+        Left (ParseIncomplete _) ->
+            getInputLine "> " >>= \case
+                Nothing -> pure acc
+                Just more -> continue (acc <> "\n" <> T.pack more)
+        _ -> pure acc
+
+flowCode :: Flow -> ExitCode
+flowCode = \case
+    Proceed -> ExitSuccess
+    ExitWith 0 -> ExitSuccess
+    ExitWith n -> ExitFailure n
+
+failWith :: ShenixError -> IO ExitCode
+failWith err = TIO.hPutStrLn stderr (renderError err) >> pure (ExitFailure 1)

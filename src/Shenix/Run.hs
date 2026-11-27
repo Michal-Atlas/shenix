@@ -1,213 +1,131 @@
--- | Running one input line: parse, plan, register, build, link.
+-- | Registering derivations for steps, building the batch, delivering results.
 module Shenix.Run (
-    Outcome (..),
-    runLine,
-    runPipeline,
+    App,
+    StepInputs (..),
+    registerStep,
+    buildBatch,
+    deliver,
 ) where
 
-import Control.Exception (IOException, try)
-import Control.Monad (filterM, forM_, when)
+import Control.Monad (forM_, when)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.Trans.Except (ExceptT (..), except, runExceptT)
+import Control.Monad.Trans.Except (ExceptT (..), except)
 import Data.Aeson (encode)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.Either (fromRight)
-import Data.Foldable (toList)
 import Data.List (nub)
-import Data.List.NonEmpty (NonEmpty)
-import Data.List.NonEmpty qualified as NE
-import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (mapMaybe, maybeToList)
-import Data.Text (Text)
+import Data.Maybe (maybeToList)
 import Data.Text qualified as T
-import Data.Text.IO qualified as TIO
-import Data.Traversable (mapAccumM)
 import Shenix.Builder (StepEnv (..), builderScript)
 import Shenix.Config (Config (..), physicalPath)
 import Shenix.Derivation (DrvSpec (..), derivationJson, drvNameFor)
-import Shenix.Error (ShenixError (..), renderError)
-import Shenix.Import (Imported (..), ensureInStore, importPath)
-import Shenix.Link (Link (..), applyLink, plannedLinks)
+import Shenix.Error (ShenixError (..))
+import Shenix.Import (ensureInStore)
+import Shenix.Link (Link (..), applyLink)
 import Shenix.Nix (NixCmd (..), isValidPath, outPathFromShow, runNix, runNixBuild)
-import Shenix.Outputs (absolutePathArgs, pathArgs)
-import Shenix.Parser (parseLine)
-import Shenix.Plan
+import Shenix.Plan (StepPlan (..), stepArgv)
 import Shenix.Progress (Event (..), StepStatus (..), emit)
+import Shenix.Quote (bashQuote)
 import Shenix.Resolve (Toolchain (..), resolveToolchain)
 import Shenix.StorePath (StorePath (..), storeRootOf)
-import Shenix.Syntax
+import Shenix.Syntax (Command (..))
 import Shenix.Verbosity (VerboseFlag (..), has)
-import System.Directory (doesPathExist, getHomeDirectory, setCurrentDirectory)
-import System.Exit (ExitCode (..))
-import System.FilePath ((</>))
-import System.IO (hFlush, stderr, stdout)
-import System.Posix.Files (getFileStatus, isRegularFile)
+import Shenix.World
+import System.Directory (doesPathExist)
+import System.FilePath (isAbsolute, makeRelative, (</>))
+import System.IO (hFlush, stdout)
 
 type App = ExceptT ShenixError IO
 
--- | Whether the shell should keep reading lines after this one.
-data Outcome = Continue ExitCode | Stop ExitCode
-    deriving stock (Eq, Show)
-
-runLine :: Config -> Text -> IO Outcome
-runLine cfg src = case parseLine src of
-    Left err -> failWith err
-    Right LineEmpty -> pure (Continue ExitSuccess)
-    Right (LineBuiltin b) -> runBuiltin b
-    Right (LinePipeline pl) -> runPipeline cfg pl >>= either failWith (const (pure (Continue ExitSuccess)))
-
-failWith :: ShenixError -> IO Outcome
-failWith err = TIO.hPutStrLn stderr (renderError err) >> pure (Continue (ExitFailure 1))
-
-runBuiltin :: Builtin -> IO Outcome
-runBuiltin = \case
-    BuiltinExit 0 -> pure (Stop ExitSuccess)
-    BuiltinExit n -> pure (Stop (ExitFailure n))
-    BuiltinCd dir -> do
-        target <- maybe getHomeDirectory pure dir
-        result <- try (setCurrentDirectory target) :: IO (Either IOException ())
-        either (const (failWith (CdFailed target))) (const (pure (Continue ExitSuccess))) result
-
-runPipeline :: Config -> Pipeline -> IO (Either ShenixError ())
-runPipeline cfg pl = runExceptT $ do
-    plan <- liftIO (planInCwd pl)
-    imports <- importAll cfg (cwdInputs plan)
-    steps <- snd <$> mapAccumM (registerStep cfg imports) Map.empty (planSteps plan)
-    reportCache cfg steps
-    _ <- ExceptT (runNixBuild cfg (registeredDrv (NE.last steps)))
-    deliver cfg plan (registeredOut <$> steps)
-
-planInCwd :: Pipeline -> IO Plan
-planInCwd pl = do
-    let commands = toList (pipelineSteps pl)
-    existing <- filterM doesPathExist (concatMap pathArgs commands)
-    hostFiles <- filterM isRegularHostFile (concatMap absolutePathArgs commands)
-    pure (planPipeline (HostView (`elem` existing) (`elem` hostFiles)) pl)
-
-{- | Only regular files (following links) are imported; directories could be
-huge, and devices or sockets cannot be added to the store.
--}
-isRegularHostFile :: FilePath -> IO Bool
-isRegularHostFile path = fromRight False <$> tryIO (isRegularFile <$> getFileStatus path)
-  where
-    tryIO = try :: IO a -> IO (Either IOException a)
-
-importAll :: Config -> [FilePath] -> App (Map FilePath Imported)
-importAll cfg paths = Map.fromList <$> traverse importOne (nub paths)
-  where
-    importOne p = do
-        imp <- ExceptT (importPath cfg p)
-        emit cfg (EvImported p (importedRoot imp) (importedKind imp))
-        pure (p, imp)
-
--- | A step registered with Nix (not necessarily built yet).
-data Registered = Registered
-    { registeredStep :: StepPlan
-    , registeredDrv :: StorePath
-    , registeredOut :: StorePath
+-- | What a step reads, already resolved against the world.
+data StepInputs = StepInputs
+    { inputStdin :: Maybe Source
+    , inputReads :: [(FilePath, Source)]
+    -- ^ Marked paths as written, with their content.
     }
 
-type Done = Map Int Registered
-
-registerStep :: Config -> Map FilePath Imported -> Done -> StepPlan -> App (Done, Registered)
-registerStep cfg imports done step = do
-    tc <- ExceptT (resolveToolchain cfg [commandName (stepCommand step)])
+registerStep :: Config -> StepPlan -> StepInputs -> App Registered
+registerStep cfg step inputs = do
+    let cmd = stepCommand step
+    tc <- ExceptT (resolveToolchain cfg [commandName cmd])
     forM_ (toolchainResolved tc) $ \(c, bin) ->
-        when (c == commandName (stepCommand step)) (emit cfg (EvResolved c bin))
-    let deps = stepDeps tc imports done step
-    ExceptT (ensureInStore cfg (depSrcs deps))
-    drv <- addDerivation cfg (drvSpecFor cfg tc step deps)
+        when (c == commandName cmd) (emit cfg (EvResolved c bin))
+    let spec = stepSpec cfg tc step inputs
+    ExceptT (ensureInStore cfg (drvSrcs spec))
+    drv <- addDerivation cfg spec
     out <- ExceptT (runNix cfg (NixDerivationShow drv) "") >>= except . outPathFromShow
-    let reg = Registered step drv out
-    pure (Map.insert (stepIndex step) reg done, reg)
+    pure (Registered cmd drv out)
+
+stepSpec :: Config -> Toolchain -> StepPlan -> StepInputs -> DrvSpec
+stepSpec cfg tc step inputs =
+    DrvSpec
+        { drvName = drvNameFor (commandName (stepCommand step))
+        , drvSystem = configSystem cfg
+        , drvBuilder = toolchainBash tc
+        , drvArgs = ["-c", builderScript env]
+        , drvSrcs = nub (toolchainSrcs tc ++ concatMap sourceSrcs sources)
+        , drvInputDrvs = nub (concatMap sourceDrvs sources)
+        }
+  where
+    reads' = inputReads inputs
+    sources = maybeToList (inputStdin inputs) ++ map snd reads'
+    absolute = Map.fromList [(p, sourcePath s) | (p, s) <- reads', isAbsolute p]
+    staged = [(p, sourcePath s) | (p, s) <- reads', not (isAbsolute p)]
+    argv = stepArgv absolute (stepCommand step)
+    env = StepEnv (toolchainBinDirs tc) argv (sourcePath <$> inputStdin inputs) staged (stepWrites step)
 
 addDerivation :: Config -> DrvSpec -> App StorePath
 addDerivation cfg spec = do
     out <- ExceptT (runNix cfg NixDerivationAdd (LBS.toStrict (encode (derivationJson spec))))
     except (storeRootOf (T.unpack out))
 
--- | The resolved inputs of one step.
-data StepDeps = StepDeps
-    { depEnv :: StepEnv
-    , depSrcs :: [StorePath]
-    , depDrvs :: [StorePath]
-    }
+{- | Register the root derivation, which depends on every step of the batch,
+and realise it with a single @nix build@.
+-}
+buildBatch :: Config -> [Registered] -> App ()
+buildBatch cfg steps = do
+    reportCache cfg steps
+    tc <- ExceptT (resolveToolchain cfg [])
+    root <- addDerivation cfg (rootSpec cfg tc steps)
+    _ <- ExceptT (runNixBuild cfg root)
+    pure ()
 
-stepDeps :: Toolchain -> Map FilePath Imported -> Done -> StepPlan -> StepDeps
-stepDeps tc imports done step = StepDeps env srcs drvs
-  where
-    stdin = stdinSource imports done step
-    staged = mapMaybe (resolveStaged imports done) (stepStaged step)
-    hostFiles = mapMaybe (\p -> (p,) . fromImport <$> Map.lookup p imports) (stepHostFiles step)
-    sources = maybeToList stdin ++ map snd staged ++ map snd hostFiles
-    stagedPaths = [(p, sourcePath src) | (p, src) <- staged]
-    command = rewriteArgs (Map.fromList [(p, sourcePath src) | (p, src) <- hostFiles]) (stepCommand step)
-    env = StepEnv (toolchainBinDirs tc) command (sourcePath <$> stdin) stagedPaths (stepOutputs step)
-    srcs = nub (toolchainSrcs tc ++ map importedRoot (concatMap sourceImports sources))
-    drvs = nub (map registeredDrv (concatMap sourceSteps sources))
-
--- | A file a step reads, and what providing it depends on.
-data Source = Source
-    { sourcePath :: FilePath
-    , sourceImports :: [Imported]
-    , sourceSteps :: [Registered]
-    }
-
-fromImport :: Imported -> Source
-fromImport i = Source (importedPath i) [i] []
-
-fromStepOut :: FilePath -> Registered -> Source
-fromStepOut sub r = Source (unStorePath (registeredOut r) </> sub) [] [r]
-
-stdinSource :: Map FilePath Imported -> Done -> StepPlan -> Maybe Source
-stdinSource imports done step = case stepStdin step of
-    StdinNone -> Nothing
-    StdinInput f -> fromImport <$> Map.lookup f imports
-    StdinPrevious -> fromStepOut "stdout" <$> Map.lookup (stepIndex step - 1) done
-
-resolveStaged :: Map FilePath Imported -> Done -> Staged -> Maybe (FilePath, Source)
-resolveStaged imports done (Staged p src) =
-    (p,) <$> case src of
-        FromCwd -> fromImport <$> Map.lookup p imports
-        FromStep k -> fromStepOut ("files" </> p) <$> Map.lookup k done
-
-drvSpecFor :: Config -> Toolchain -> StepPlan -> StepDeps -> DrvSpec
-drvSpecFor cfg tc step deps =
+-- | A manifest of all step outputs; it only uses bash builtins.
+rootSpec :: Config -> Toolchain -> [Registered] -> DrvSpec
+rootSpec cfg tc steps =
     DrvSpec
-        { drvName = drvNameFor (commandName (stepCommand step))
+        { drvName = "shenix-script"
         , drvSystem = configSystem cfg
         , drvBuilder = toolchainBash tc
-        , drvArgs = ["-c", builderScript (depEnv deps)]
-        , drvSrcs = depSrcs deps
-        , drvInputDrvs = depDrvs deps
+        , drvArgs = ["-c", "printf '%s\\n' " <> outs <> " > \"$out\""]
+        , drvSrcs = toolchainSrcs tc
+        , drvInputDrvs = nub (map registeredDrv steps)
         }
+  where
+    outs = T.unwords (map (bashQuote . T.pack . unStorePath . registeredOut) steps)
 
 -- | With the @steps@ flag, say which steps are cached before building.
-reportCache :: Config -> NonEmpty Registered -> App ()
+reportCache :: Config -> [Registered] -> App ()
 reportCache cfg steps = when (has ShowSteps (configVerbosity cfg)) $ forM_ steps $ \r -> do
     valid <- liftIO (isValidPath cfg (registeredOut r))
-    let step = registeredStep r
-        status = if valid then StepCached else StepTodo
-    emit cfg (EvStep (stepCommand step) status (registeredOut r))
+    let status = if valid then StepCached else StepTodo
+    emit cfg (EvStep (registeredCommand r) status (registeredOut r))
 
--- | Link outputs into the working directory; print stdout unless redirected.
-deliver :: Config -> Plan -> NonEmpty StorePath -> App ()
-deliver cfg plan outs = do
-    forM_ (plannedLinks plan (onDisk <$> outs)) (linkIfPresent cfg)
-    case planStdout plan of
-        Just _ -> pure ()
-        Nothing -> liftIO (printStdout (onDisk (NE.last outs)))
+-- | After a successful build: print stdout in order, then link written files.
+deliver :: Config -> World -> App ()
+deliver cfg world = do
+    liftIO (mapM_ (printStdout . onDisk . unStorePath) (batchPrints world))
+    forM_ (pendingLinks world) $ \(path, file) -> linkIfPresent cfg world (Link path (onDisk file))
   where
-    onDisk = StorePath . physicalPath cfg . unStorePath
+    onDisk = physicalPath cfg
 
-linkIfPresent :: Config -> Link -> App ()
-linkIfPresent cfg link = do
+linkIfPresent :: Config -> World -> Link -> App ()
+linkIfPresent cfg world link = do
     present <- liftIO (doesPathExist (linkTarget link))
     when present $ do
         ExceptT (applyLink link)
-        emit cfg (EvLinked (linkPath link) (linkTarget link))
+        emit cfg (EvLinked (makeRelative (worldCwd world) (linkPath link)) (linkTarget link))
 
-printStdout :: StorePath -> IO ()
-printStdout (StorePath out) = BS.readFile (out </> "stdout") >>= BS.putStr >> hFlush stdout
+printStdout :: FilePath -> IO ()
+printStdout out = BS.readFile (out </> "stdout") >>= BS.putStr >> hFlush stdout

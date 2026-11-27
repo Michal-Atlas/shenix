@@ -3,7 +3,7 @@ module Shenix.ProgressSpec (spec) where
 import Data.Set qualified as Set
 import Shenix.Progress
 import Shenix.StorePath (StorePath (..))
-import Shenix.Syntax (Command (..))
+import Shenix.Syntax (Argument (..), Command (..), Marker (..))
 import Shenix.Verbosity
 import Test.Hspec
 
@@ -14,7 +14,7 @@ spec :: Spec
 spec = do
     describe "renderEvent" $ do
         it "labels cached and pending steps without paths by default" $ do
-            renderEvent quiet (EvStep (Command "echo" ["hi"]) StepCached (StorePath "/nix/store/h-echo"))
+            renderEvent quiet (EvStep (Command "echo" [ArgText "hi"]) StepCached (StorePath "/nix/store/h-echo"))
                 `shouldBe` "[cached] echo hi"
             renderEvent quiet (EvStep (Command "wc" []) StepTodo (StorePath "/nix/store/h-wc"))
                 `shouldBe` "[todo] wc"
@@ -22,7 +22,7 @@ spec = do
             renderEvent withPaths (EvStep (Command "wc" []) StepTodo (StorePath "/nix/store/h-wc"))
                 `shouldBe` "[todo] wc  /nix/store/h-wc"
         it "quotes arguments that contain spaces" $
-            renderEvent quiet (EvStep (Command "tr" [" ", "\n"]) StepCached (StorePath "/nix/store/o"))
+            renderEvent quiet (EvStep (Command "tr" [ArgText " ", ArgText "\n"]) StepCached (StorePath "/nix/store/o"))
                 `shouldBe` "[cached] tr ' ' '\n'"
         it "shortens paths in other events unless paths is set" $ do
             let ev = EvLinked "out" "/nix/store/abc-shenix-tr/stdout"
@@ -31,6 +31,9 @@ spec = do
         it "shows imported inputs" $
             renderEvent quiet (EvImported "in" (StorePath "/nix/store/i-in") AddedToStore)
                 `shouldBe` "input in (added) in"
+        it "shows markers and where an input came from" $
+            renderEvent quiet (EvReused "log" (Command "sh" [ArgFile MarkInOut "log"]))
+                `shouldBe` "input log (written by: sh <*>log)"
     describe "eventFlag" $
         it "maps steps to the steps flag" $
             eventFlag (EvStep (Command "a" []) StepTodo (StorePath "/nix/store/x")) `shouldBe` ShowSteps

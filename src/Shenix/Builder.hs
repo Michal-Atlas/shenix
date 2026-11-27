@@ -9,13 +9,13 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Shenix.Quote (bashQuote)
-import Shenix.Syntax (Command (..))
 import System.FilePath (takeDirectory)
 
 -- | Everything the script needs, with all store paths already resolved.
 data StepEnv = StepEnv
     { envBinDirs :: [FilePath]
-    , envCommand :: Command
+    , envArgv :: [Text]
+    -- ^ The command and its arguments, markers already removed.
     , envStdin :: Maybe FilePath
     , envStaged :: [(FilePath, FilePath)]
     -- ^ (relative destination, absolute source)
@@ -29,7 +29,7 @@ builderScript env =
         ( preamble (envBinDirs env)
             ++ map stageLine (envStaged env)
             ++ map outputDirLine (envOutputs env)
-            ++ [commandLine (envCommand env) (envStdin env)]
+            ++ [commandLine (envArgv env) (envStdin env)]
             ++ map collectLine (envOutputs env)
         )
 
@@ -43,35 +43,34 @@ preamble dirs =
 
 stageLine :: (FilePath, FilePath) -> Text
 stageLine (dest, src) =
-    ifExists (quote src) $
-        mkdirFor (quote (takeDirectory dest))
-            <> ("cp -rL " <> quote src <> " " <> quote dest)
-            <> (" && chmod -R u+w " <> quote dest)
+    mkdirFor (quote (takeDirectory dest))
+        <> ("cp -rL " <> quote src <> " " <> quote dest)
+        <> (" && chmod -R u+w " <> quote dest)
 
--- | Let the command create outputs inside directories, e.g. @./out/file@.
+-- | Let the command create outputs inside directories, e.g. @>*out/file@.
 outputDirLine :: FilePath -> Text
 outputDirLine p = "mkdir -p " <> quote (takeDirectory p)
 
-commandLine :: Command -> Maybe FilePath -> Text
-commandLine (Command name args) stdin =
-    T.unwords (map bashQuote (name : args))
+commandLine :: [Text] -> Maybe FilePath -> Text
+commandLine argv stdin =
+    T.unwords (map bashQuote argv)
         <> (" < " <> quote (fromMaybe "/dev/null" stdin))
         <> " > \"$out/stdout\""
 
+-- | Declared outputs must exist; a missing one fails the step.
 collectLine :: FilePath -> Text
 collectLine p =
-    ifExists (quote p) $
-        mkdirFor (filesDir (takeDirectory p))
-            <> ("cp -rP " <> quote p <> " " <> filesDir p)
+    ("[ -e " <> quote p <> " ] || { echo " <> missing <> " >&2; exit 1; }; ")
+        <> mkdirFor (filesDir (takeDirectory p))
+        <> ("cp -rP " <> quote p <> " " <> filesDir p)
+  where
+    missing = bashQuote ("shenix: declared output " <> T.pack p <> " was not created")
 
 filesDir :: FilePath -> Text
 filesDir p = "\"$out/files\"/" <> quote p
 
 mkdirFor :: Text -> Text
 mkdirFor dir = "mkdir -p " <> dir <> " && "
-
-ifExists :: Text -> Text -> Text
-ifExists path body = "if [ -e " <> path <> " ]; then " <> body <> "; fi"
 
 quote :: FilePath -> Text
 quote = bashQuote . T.pack
