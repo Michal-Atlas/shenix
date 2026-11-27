@@ -36,6 +36,7 @@ import Shenix.Progress (Event (..), StepStatus (..), emit)
 import Shenix.Resolve (Toolchain (..), resolveToolchain)
 import Shenix.StorePath (StorePath (..), storeRootOf)
 import Shenix.Syntax
+import Shenix.Verbosity (VerboseFlag (..), has)
 import System.Directory (doesPathExist, getHomeDirectory, setCurrentDirectory)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -68,7 +69,6 @@ runBuiltin = \case
 
 runPipeline :: Config -> Pipeline -> IO (Either ShenixError ())
 runPipeline cfg pl = runExceptT $ do
-    emit cfg (EvPipeline pl)
     plan <- liftIO (planInCwd pl)
     imports <- importAll cfg (cwdInputs plan)
     steps <- snd <$> mapAccumM (registerStep cfg imports) Map.empty (planSteps plan)
@@ -106,7 +106,6 @@ registerStep cfg imports done step = do
     let deps = stepDeps tc imports done step
     ExceptT (ensureInStore cfg (depSrcs deps))
     drv <- addDerivation cfg (drvSpecFor cfg tc step deps)
-    emit cfg (EvRegistered (stepIndex step) drv)
     out <- ExceptT (runNix cfg (NixDerivationShow drv) "") >>= except . outPathFromShow
     let reg = Registered step drv out
     pure (Map.insert (stepIndex step) reg done, reg)
@@ -170,12 +169,13 @@ drvSpecFor cfg tc step deps =
         , drvInputDrvs = depDrvs deps
         }
 
+-- | With the @steps@ flag, say which steps are cached before building.
 reportCache :: Config -> NonEmpty Registered -> App ()
-reportCache cfg steps = forM_ steps $ \r -> do
+reportCache cfg steps = when (has ShowSteps (configVerbosity cfg)) $ forM_ steps $ \r -> do
     valid <- liftIO (isValidPath cfg (registeredOut r))
     let step = registeredStep r
-        status = if valid then StepCached else StepBuilding
-    emit cfg (EvStep (stepIndex step) (length steps) (stepCommand step) status (registeredOut r))
+        status = if valid then StepCached else StepTodo
+    emit cfg (EvStep (stepCommand step) status (registeredOut r))
 
 -- | Link outputs into the working directory; print stdout unless redirected.
 deliver :: Config -> Plan -> NonEmpty StorePath -> App ()

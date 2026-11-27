@@ -7,7 +7,10 @@
 # The commands used must resolve into /nix/store via PATH (e.g. `nix develop`).
 set -euo pipefail
 
-shenix=$(realpath "$1")
+shenix_bin=$(realpath "$1")
+timeout_bin=$(command -v timeout)
+# Never let a hung build stall the whole suite.
+run_shenix() { "$timeout_bin" 300 "$shenix_bin" "$@"; }
 farm=${2:-}
 root=${SHENIX_TEST_DIR:-$PWD/.shenix-test}
 failures=0
@@ -26,50 +29,57 @@ chmod -R u+w "$root" 2>/dev/null || true
 rm -rf "$root"
 
 fresh stdout-link
-"$shenix" -c 'echo hello | tr a-z A-Z > shout'
+run_shenix -c 'echo hello | tr a-z A-Z > shout'
 check "'>' links stdout into the store" in_store shout ""
 check "'>' content" test "$(cat shout)" = HELLO
 
 fresh caching
 nonce="cache-me-$(date +%s%N)" # fresh derivations on every run of this script
-"$shenix" -c "echo $nonce | tr a-z A-Z" >/dev/null
-log=$("$shenix" -v -c "echo $nonce | wc -c" 2>&1 >/dev/null)
-check "shared prefix step is cached" grep -q "\[1/2\] echo $nonce  cached" <<<"$log"
-check "new step is built" grep -q '\[2/2\] wc -c  building' <<<"$log"
-log=$("$shenix" -v -c "echo $nonce | wc -c" 2>&1 >/dev/null)
-check "identical rerun is fully cached" grep -q '\[2/2\] wc -c  cached' <<<"$log"
+run_shenix -c "echo $nonce | tr a-z A-Z" >/dev/null
+log=$(run_shenix --verbose=steps -c "echo $nonce | wc -c" 2>&1 >/dev/null)
+check "shared prefix step is cached" grep -qx "\[cached\] echo $nonce" <<<"$log"
+check "new step is still to build" grep -qx '\[todo\] wc -c' <<<"$log"
+check "paths are hidden by default" bash -c '! grep -q /nix/store <<<"$1"' _ "$log"
+log=$(run_shenix --verbose=steps,paths -c "echo $nonce | wc -c" 2>&1 >/dev/null)
+check "identical rerun is fully cached" grep -q '^\[cached\] wc -c  /nix/store/' <<<"$log"
+out=$(run_shenix -v -c "echo $nonce-nom | tr a-z A-Z" 2>/dev/null)
+check "-v builds through nom" test "$out" = "${nonce^^}-NOM"
 
 fresh failure
-rc=0; "$shenix" -c 'ls /does-not-exist > nope' 2>/dev/null || rc=$?
+rc=0; run_shenix -c 'ls /does-not-exist > nope' 2>/dev/null || rc=$?
 check "failing step exits 1" test "$rc" = 1
+rc=0; run_shenix -v -c 'ls /does-not-exist' >/dev/null 2>&1 || rc=$?
+check "failing step under nom exits 1" test "$rc" = 1
 check "failing step links nothing" test ! -e nope -a ! -L nope
 
 fresh stdin
 printf 'b\na\n' > in.txt
-check "'<' feeds the first step" test "$("$shenix" -c 'tr a-z A-Z < in.txt')" = "$(printf 'B\nA')"
-"$shenix" -c 'tr a-z A-Z < in.txt > upper'
-check "'<' accepts an earlier result" test "$("$shenix" -c 'cat < upper')" = "$(printf 'B\nA')"
+log=$(run_shenix --verbose=inputs -c 'cat < in.txt' 2>&1 >/dev/null)
+check "--verbose=inputs reports the import" grep -q '^input in.txt ' <<<"$log"
+check "'<' feeds the first step" test "$(run_shenix -c 'tr a-z A-Z < in.txt')" = "$(printf 'B\nA')"
+run_shenix -c 'tr a-z A-Z < in.txt > upper'
+check "'<' accepts an earlier result" test "$(run_shenix -c 'cat < upper')" = "$(printf 'B\nA')"
 
 fresh outputs
-"$shenix" -c 'touch ./out/made'
+run_shenix -c 'touch ./out/made'
 check "detected output is linked" in_store out/made ""
 printf 'x\n' > in.txt
-"$shenix" -c 'cp ./in.txt ./copy.txt'
+run_shenix -c 'cp ./in.txt ./copy.txt'
 check "existing input is staged" test "$(cat copy.txt)" = "$(cat in.txt)"
-"$shenix" -c 'touch ./later | cat ./later > seen'
+run_shenix -c 'touch ./later | cat ./later > seen'
 check "later step sees earlier output" test -L later -a -L seen
 
 fresh custom-store
 store="$root/store"
-SHENIX_STORE="local?root=$store" "$shenix" -c 'echo isolated > iso'
+SHENIX_STORE="local?root=$store" run_shenix -c 'echo isolated > iso'
 check "SHENIX_STORE builds into that store" in_store iso "$store"
 check "SHENIX_STORE content" test "$(cat iso)" = isolated
 
 if [[ -n $farm ]]; then
   fresh linkfarm
-  out=$(env -i SHENIX_PATH="$farm" SHENIX_NIX="${SHENIX_NIX:-$(command -v nix)}" "$shenix" -c 'echo b a | tr a-z A-Z')
+  out=$(env -i SHENIX_PATH="$farm" SHENIX_NIX="${SHENIX_NIX:-$(command -v nix)}" "$timeout_bin" 300 "$shenix_bin" -c 'echo b a | tr a-z A-Z')
   check "SHENIX_PATH resolves from the linkFarm" test "$out" = "B A"
-  rc=0; env -i SHENIX_PATH="$farm" SHENIX_NIX="${SHENIX_NIX:-$(command -v nix)}" "$shenix" -c 'no-such-tool' 2>/dev/null || rc=$?
+  rc=0; env -i SHENIX_PATH="$farm" SHENIX_NIX="${SHENIX_NIX:-$(command -v nix)}" "$timeout_bin" 300 "$shenix_bin" -c 'no-such-tool' 2>/dev/null || rc=$?
   check "SHENIX_PATH reports missing commands" test "$rc" = 1
 fi
 

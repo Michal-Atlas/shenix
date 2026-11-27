@@ -1,7 +1,6 @@
 -- | Runtime configuration, read from the environment.
 module Shenix.Config (
     Config (..),
-    Verbosity (..),
     loadConfig,
     envFrom,
     storeRootFromUri,
@@ -13,15 +12,15 @@ import Data.List (stripPrefix)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Shenix.Verbosity (Verbosity)
 import System.Environment (getEnvironment)
 import System.Info (arch, os)
-
-data Verbosity = Quiet | Verbose
-    deriving stock (Eq, Show)
 
 data Config = Config
     { configNix :: FilePath
     -- ^ @SHENIX_NIX@: the nix binary (default @nix@).
+    , configNom :: FilePath
+    -- ^ @SHENIX_NOM@: the nix-output-monitor binary (default @nom@).
     , configStore :: Maybe Text
     -- ^ @SHENIX_STORE@: a store URL or path passed as @--store@.
     , configStoreRoot :: Maybe FilePath
@@ -42,6 +41,7 @@ envFrom :: [(String, String)] -> Verbosity -> Config
 envFrom env verbosity =
     Config
         { configNix = fromMaybe "nix" (nonEmpty "SHENIX_NIX")
+        , configNom = fromMaybe "nom" (nonEmpty "SHENIX_NOM")
         , configStore = T.pack <$> nonEmpty "SHENIX_STORE"
         , configStoreRoot = nonEmpty "SHENIX_STORE" >>= storeRootFromUri . T.pack
         , configLinkFarm = nonEmpty "SHENIX_PATH"

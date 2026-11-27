@@ -39,6 +39,7 @@ library
     Shenix.Run
     Shenix.StorePath
     Shenix.Syntax
+    Shenix.Verbosity
 
   build-depends:
     , aeson           >=2.1
@@ -60,6 +61,7 @@ executable shenix
   ghc-options:    -threaded
   build-depends:
     , base
+    , containers
     , optparse-applicative
     , shenix
     , text
@@ -80,6 +82,7 @@ test-suite spec
     Shenix.ProgressSpec
     Shenix.QuoteSpec
     Shenix.StorePathSpec
+    Shenix.VerbositySpec
 
   build-depends:
     , aeson

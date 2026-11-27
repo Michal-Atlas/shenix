@@ -3,13 +3,12 @@
 A shell where **every step of a pipeline is a Nix derivation**.
 
 ```console
-$ shenix -v -c 'echo hello | tr a-z A-Z > shout'
-[1/2] echo hello  building  /nix/store/…-shenix-echo
-[2/2] tr a-z A-Z  building  /nix/store/…-shenix-tr
-link shout -> /nix/store/…-shenix-tr/stdout
-$ shenix -v -c 'echo hello | wc -c'
-[1/2] echo hello  cached    /nix/store/…-shenix-echo
-[2/2] wc -c  building  /nix/store/…-shenix-wc
+$ shenix -c 'echo hello | tr a-z A-Z > shout'
+$ cat shout
+HELLO
+$ shenix --verbose=steps -c 'echo hello | wc -c'
+[cached] echo hello
+[todo] wc -c
 6
 ```
 
@@ -36,6 +35,24 @@ $ shenix -v -c 'echo hello | wc -c'
 No Nix expressions are evaluated: derivations are written as JSON directly, so
 no `--impure` is needed. Every nix call passes `--option substitute false`.
 
+## Verbosity
+
+`-v` shows build progress through [nix-output-monitor](https://github.com/maralorn/nix-output-monitor).
+Repeating it adds more; `--verbose=FLAGS` picks exactly what you want, and both combine.
+
+| Flag       | Shows | Enabled by |
+|------------|-------|------------|
+| `progress` | nom's live build progress | `-v` |
+| `steps`    | `[cached]` / `[todo]` per step before building | `-vv` |
+| `inputs`   | files imported into the store | `-vv` |
+| `links`    | links created in the working directory | `-vv` |
+| `resolve`  | which binary each command resolved to | `-vvv` |
+| `paths`    | full store paths in all of the above (shortened otherwise) | `-vvv` |
+| `logs`     | full build logs | `-vvvv` |
+| `nix`      | every `nix` command shenix runs | `-vvvv` |
+
+Example: `shenix --verbose=steps,paths -c 'echo hi | wc -c'`.
+
 ## Environment
 
 | Variable        | Meaning |
@@ -44,6 +61,7 @@ no `--impure` is needed. Every nix call passes `--option substitute false`.
 | `SHENIX_STORE`  | A store to use instead of the default one (`--store`), e.g. `local?root=/tmp/st` or a path. Needed tools are copied there first. |
 | `SHENIX_SYSTEM` | Derivation `system` (default: the host). |
 | `SHENIX_NIX`    | The `nix` binary (the flake package defaults it to its pinned Nix). |
+| `SHENIX_NOM`    | The `nom` binary used for `progress` (the flake package defaults it to its pinned nom). |
 
 ## Development
 

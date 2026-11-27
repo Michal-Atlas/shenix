@@ -10,6 +10,7 @@ import Shenix.PlanSpec qualified
 import Shenix.ProgressSpec qualified
 import Shenix.QuoteSpec qualified
 import Shenix.StorePathSpec qualified
+import Shenix.VerbositySpec qualified
 import Test.Hspec
 
 main :: IO ()
@@ -24,3 +25,4 @@ main = hspec $ do
     describe "Progress" Shenix.ProgressSpec.spec
     describe "Quote" Shenix.QuoteSpec.spec
     describe "StorePath" Shenix.StorePathSpec.spec
+    describe "Verbosity" Shenix.VerbositySpec.spec

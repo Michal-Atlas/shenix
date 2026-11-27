@@ -1,10 +1,12 @@
 module Shenix.NixSpec (spec) where
 
 import Data.List (isInfixOf)
-import Shenix.Config (Config (..), Verbosity (..), envFrom, logicalPath, physicalPath, storeRootFromUri)
+import Data.Set qualified as Set
+import Shenix.Config (Config (..), envFrom, logicalPath, physicalPath, storeRootFromUri)
 import Shenix.Error (ShenixError (..))
 import Shenix.Nix
 import Shenix.StorePath (StorePath (..))
+import Shenix.Verbosity (VerboseFlag (..), Verbosity (..), quiet)
 import Test.Hspec
 import Test.QuickCheck
 
@@ -14,7 +16,8 @@ genNixCmd =
         [ NixStoreAdd "f" "/tmp/f"
         , NixDerivationAdd
         , NixDerivationShow drv
-        , NixBuild drv
+        , NixBuild Plain drv
+        , NixBuild ForNom drv
         , NixPathInfo (StorePath "/nix/store/o-out")
         , NixCopy "local?root=/tmp/s" [StorePath "/nix/store/o-out"]
         ]
@@ -22,8 +25,8 @@ genNixCmd =
     drv = StorePath "/nix/store/d-x.drv"
 
 defaultCfg, storeCfg :: Config
-defaultCfg = envFrom [] Quiet
-storeCfg = envFrom [("SHENIX_STORE", "/tmp/s")] Quiet
+defaultCfg = envFrom [] quiet
+storeCfg = envFrom [("SHENIX_STORE", "/tmp/s")] quiet
 
 isStoreCmd :: NixCmd -> Bool
 isStoreCmd = \case
@@ -42,13 +45,20 @@ spec = do
                 not (["--store"] `isInfixOf` nixArgs defaultCfg cmd)
                     && (["--store", "/tmp/s"] `isInfixOf` nixArgs storeCfg cmd) == isStoreCmd cmd
         it "builds the out output of a derivation" $
-            take 4 (nixArgs defaultCfg (NixBuild (StorePath "/nix/store/d-x.drv")))
+            take 4 (nixArgs defaultCfg (NixBuild Plain (StorePath "/nix/store/d-x.drv")))
                 `shouldBe` ["build", "--no-link", "--print-out-paths", "/nix/store/d-x.drv^out"]
         it "prints build logs only when verbose" $ do
-            let build = NixBuild (StorePath "/nix/store/d-x.drv")
+            let build = NixBuild Plain (StorePath "/nix/store/d-x.drv")
+                logs = defaultCfg{configVerbosity = Verbosity (Set.singleton ShowLogs)}
             nixArgs defaultCfg build `shouldNotSatisfy` elem "--print-build-logs"
             nixArgs defaultCfg build `shouldSatisfy` elem "--quiet"
-            nixArgs defaultCfg{configVerbosity = Verbose} build `shouldSatisfy` elem "--print-build-logs"
+            nixArgs logs build `shouldSatisfy` elem "--print-build-logs"
+        it "emits internal-json logs only for nom" $ do
+            let forNom = nixArgs defaultCfg (NixBuild ForNom (StorePath "/nix/store/d-x.drv"))
+            forNom `shouldSatisfy` isInfixOf ["--log-format", "internal-json", "-v"]
+            forNom `shouldNotSatisfy` elem "--quiet"
+            nixArgs defaultCfg (NixBuild Plain (StorePath "/nix/store/d-x.drv"))
+                `shouldNotSatisfy` elem "internal-json"
     describe "storeRootFromUri" $ do
         it "treats a plain path as a chroot store" $
             storeRootFromUri "/srv/st" `shouldBe` Just "/srv/st"
@@ -57,7 +67,7 @@ spec = do
         it "has no root for the daemon" $
             storeRootFromUri "daemon" `shouldBe` Nothing
     describe "physicalPath / logicalPath" $ do
-        let chroot = envFrom [("SHENIX_STORE", "local?root=/srv/st")] Quiet
+        let chroot = envFrom [("SHENIX_STORE", "local?root=/srv/st")] quiet
         it "maps store paths into the chroot and back" $ do
             physicalPath chroot "/nix/store/o-x" `shouldBe` "/srv/st/nix/store/o-x"
             logicalPath chroot "/srv/st/nix/store/o-x" `shouldBe` "/nix/store/o-x"

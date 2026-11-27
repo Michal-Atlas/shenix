@@ -33,20 +33,21 @@
                 ghcid = null;
               };
               hlsCheck.enable = false;
-              mkShellArgs.packages = [ pkgs.nixVersions.latest pkgs.jq ];
+              mkShellArgs.nativeBuildInputs = [ pkgs.nixVersions.latest pkgs.nix-output-monitor ];
             };
             autoWire = [ "devShells" "checks" ];
           };
 
-          # The shell drives the pinned Nix by default (SHENIX_NIX overrides it),
-          # so the derivation JSON format always matches.
+          # The shell drives the pinned Nix and nom by default (SHENIX_NIX and
+          # SHENIX_NOM override them), so the derivation JSON format always matches.
           packages.default = pkgs.symlinkJoin {
             name = "shenix";
             paths = [ hp.shenix ];
             nativeBuildInputs = [ pkgs.makeWrapper ];
             postBuild = ''
               wrapProgram $out/bin/shenix \
-                --set-default SHENIX_NIX ${pkgs.nixVersions.latest}/bin/nix
+                --set-default SHENIX_NIX ${pkgs.nixVersions.latest}/bin/nix \
+                --set-default SHENIX_NOM ${pkgs.nix-output-monitor}/bin/nom
             '';
             meta.mainProgram = "shenix";
           };
